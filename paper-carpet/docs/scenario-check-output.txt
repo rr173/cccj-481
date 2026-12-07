@@ -10,16 +10,31 @@ test_revised_hatch_preserves_laid_left_pieces_and_uses_rotation (test_geometry_s
 test_templates_have_exact_outer_edge_colors (test_geometry_solver.GeometrySolverTests.test_templates_have_exact_outer_edge_colors) ... ok
 test_handoff_is_recorded_once_and_survives_process_restart (test_maker_service.MakerBindingTests.test_handoff_is_recorded_once_and_survives_process_restart) ... ok
 test_one_piece_binds_to_one_claim_target (test_maker_service.MakerBindingTests.test_one_piece_binds_to_one_claim_target) ... ok
+test_remade_return_keeps_orientation_colors_and_source_chain (test_remanufacture.RemadePieceReturnTests.test_remade_return_keeps_orientation_colors_and_source_chain) ... ok
+test_remade_return_rejects_tampered_snapshot (test_remanufacture.RemadePieceReturnTests.test_remade_return_rejects_tampered_snapshot) ... ok
+test_block_must_be_connected (test_remanufacture.RemakeJobTests.test_block_must_be_connected) ... ok
+test_bound_remade_piece_cannot_be_remanufactured (test_remanufacture.RemakeJobTests.test_bound_remade_piece_cannot_be_remanufactured) ... ok
+test_cut_splice_mismatch_between_two_genuine_cut_sides (test_remanufacture.RemakeJobTests.test_cut_splice_mismatch_between_two_genuine_cut_sides) ... ok
+test_each_cell_consumed_once_across_jobs (test_remanufacture.RemakeJobTests.test_each_cell_consumed_once_across_jobs) ... ok
+test_one_job_can_produce_multiple_outputs (test_remanufacture.RemakeJobTests.test_one_job_can_produce_multiple_outputs) ... ok
+test_same_id_changed_content_conflicts_and_is_atomic (test_remanufacture.RemakeJobTests.test_same_id_changed_content_conflicts_and_is_atomic) ... ok
+test_splice_requires_matching_colours (test_remanufacture.RemakeJobTests.test_splice_requires_matching_colours) ... ok
+test_whole_piece_recycle_keeps_origin_chain (test_remanufacture.RemakeJobTests.test_whole_piece_recycle_keeps_origin_chain) ... ok
+test_later_template_edit_does_not_change_returned_snapshot (test_remanufacture.ReturnStockTests.test_later_template_edit_does_not_change_returned_snapshot) ... ok
+test_return_is_idempotent_and_one_removal_enters_once (test_remanufacture.ReturnStockTests.test_return_is_idempotent_and_one_removal_enters_once) ... ok
+test_returned_piece_leaves_catalogue_and_cannot_bind (test_remanufacture.ReturnStockTests.test_returned_piece_leaves_catalogue_and_cannot_bind) ... ok
+test_wrong_maker_and_bad_snapshot_rejected (test_remanufacture.ReturnStockTests.test_wrong_maker_and_bad_snapshot_rejected) ... ok
+test_full_snapshot_recovers_seam_hidden_edges (test_remanufacture.SnapshotReconstructionTests.test_full_snapshot_recovers_seam_hidden_edges) ... ok
 
 ----------------------------------------------------------------------
-Ran 10 tests in 0.136s
+Ran 25 tests in 0.645s
 
 OK
 ==> Real HTTP scenario (two makers + install, independent restarts)
-Run directory: /workspace/paper-carpet/data/scenario-runs/20261207-200611-897d28
-Maker A: http://127.0.0.1:37829  db=/workspace/paper-carpet/data/scenario-runs/20261207-200611-897d28/maker-a.sqlite3
-Maker B: http://127.0.0.1:42415  db=/workspace/paper-carpet/data/scenario-runs/20261207-200611-897d28/maker-b.sqlite3
-Install: http://127.0.0.1:36609  db=/workspace/paper-carpet/data/scenario-runs/20261207-200611-897d28/install.sqlite3
+Run directory: /workspace/paper-carpet/data/scenario-runs/20261207-225637-7675e8
+Maker A: http://127.0.0.1:32967  db=/workspace/paper-carpet/data/scenario-runs/20261207-225637-7675e8/maker-a.sqlite3
+Maker B: http://127.0.0.1:46605  db=/workspace/paper-carpet/data/scenario-runs/20261207-225637-7675e8/maker-b.sqlite3
+Install: http://127.0.0.1:42467  db=/workspace/paper-carpet/data/scenario-runs/20261207-225637-7675e8/install.sqlite3
 
 ==============================================================================
 1. 启动三家独立 SQLite/HTTP 进程并登记两家制作站模板、实片
@@ -164,11 +179,76 @@ Install: http://127.0.0.1:36609  db=/workspace/paper-carpet/data/scenario-runs/2
 14. 事件台账与进程日志
 ==============================================================================
   ✅ PASS 安装台事件台账包含分区、求解、回执、铺设、拆除和缺损记录
+
+==============================================================================
+15. 安装台对真实拆下的实片办返库；同一拆除只入库一次，旧计划不能再放该片
+==============================================================================
+  ✅ PASS 实际拆除已铺 A-L-01，取得拆除事件
+  ✅ PASS 未真实拆下的实片不能办返库
+  ✅ PASS 安装台向原制作站 A 交接 A-L-01，A 实际收下
+  ✅ PASS 首次返库以实际铺设留存的格形为准
+  ✅ PASS 同一拆除只能返库一次
+  ✅ PASS 同号返库重送返回原结果（幂等）
+  ✅ PASS A 站按拆除事件和返库编号建立逐格库存
+  ✅ PASS 返库后原铺设计划不能让 A-L-01 再次入场
+  ✅ PASS 求解候选不含已返库 A-L-01，旧目录/旧计划不能重新可领
+  ✅ PASS A-L-01 离开正常目录，只在返库库存中可见
+  ✅ PASS 实际拆除 B-D-01 准备返 B 站
+  ✅ PASS 制作站 B 已停止
+  ✅ PASS B 不可达时返库交接保留为待续办，安装台不假装成功
+  ✅ PASS 断线期间返库交接记录仍在安装台本地
+  ✅ PASS B 恢复后续办成功，制作站实际收下
+  ✅ PASS 续办后交接状态为 accepted
+  ✅ PASS B 站按真实拆除建立逐格返库库存
+  ✅ PASS 续办重放不重复入库（同一拆除只入库一次）
+
+==============================================================================
+16. 模板事后修改不能改变已返库纸；返库快照保持原样
+==============================================================================
+  ✅ PASS 后来的模板修改不影响已返库实片的边色
+
+==============================================================================
+17. 制作站再制：从返库片裁连通格块、旋转平移、拼接，且逐格来源可核
+==============================================================================
+  ✅ PASS 再制 JOB-RM-1 产出新编号实片 A-RM-MONO-1
+  ✅ PASS 同号同内容再制重送幂等返回原结果
+  ✅ PASS 同号改内容的再制冲突，且不产生部分变更
+  ✅ PASS 已耗用格从可用库存扣除，未用格保留原返库编号和坐标
+  ✅ PASS 新片逐格来源指回最初返库片和基准格位
+  ✅ PASS 分次再制：用同一返库片剩余格旋转+拼接成新片 A-RM-DOM-2
+  ✅ PASS 拼接两侧边色一致
+  ✅ PASS 同一来源分次使用后全部格位实际耗用完毕
+  ✅ PASS 拼接片每格都能核到最初返库片的对应基准格
+
+==============================================================================
+18. 再制片再次裁拼（多次裁分/旋转/拼接）与整片回炉、竞争领用隔离
+==============================================================================
+  ✅ PASS 新编号再制片进入正常目录，状态为可领再制库存
+  ✅ PASS 再制新片以可领实片身份进入现有求解候选
+  ✅ PASS 再制片按登记的允许朝向（identity/rotate180）参加求解
+  ✅ PASS 再制库存片可被领单绑定
+  ✅ PASS 领用绑定先办成后，该片不能再投入再制
+  ✅ PASS 未绑定再制库存整片可直接回炉再制
+  ✅ PASS 回炉后原再制片标记耗用，离开正常目录
+  ✅ PASS 经过两次再制后来源仍追溯到最初返库片 A-L-01
+
+==============================================================================
+19. 重启后来源与实际耗用记录可核；返库/再制台账持久化
+==============================================================================
+  ✅ PASS A 站重启后逐格来源链仍在
+  ✅ PASS A 站重启后再制登记台账仍在
+  ✅ PASS A 站重启后返库库存及耗用状态仍在
+  ✅ PASS 安装台重启后返库交接记录仍在
+  ✅ PASS 重启后重放返库仍幂等，不重复入库
+
+==============================================================================
+20. 事件台账与进程日志
+==============================================================================
   ✅ PASS maker-A 日志已写入 maker-a.log
   ✅ PASS maker-B 日志已写入 maker-b.log
   ✅ PASS install 日志已写入 install.log
 
-Scenario artifacts: /workspace/paper-carpet/data/scenario-runs/20261207-200611-897d28
-CHECK SUMMARY: 91 passed, 0 failed
+Scenario artifacts: /workspace/paper-carpet/data/scenario-runs/20261207-225637-7675e8
+CHECK SUMMARY: 132 passed, 0 failed
 SCENARIO_PASS: two maker stations, independent restarts, offline handoff/receipt replay,
                constrained replanning, real lay/remove and conflict reporting all verified.

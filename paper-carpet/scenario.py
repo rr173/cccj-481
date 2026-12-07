@@ -494,10 +494,293 @@ def main() -> int:
         check(ip.get("gaps") == [[0, 0]], "无解冲突包含缺口坐标 [[0,0]]", ip.get("gaps"))
 
         section("14. 事件台账与进程日志")
-        events = get(url_i, "/api/install/events")[1].get("events", [])
-        kinds = {e["kind"] for e in events}
-        check({"zone_updated", "solve", "receipt_ingested", "laid", "removed", "defect"} <= kinds,
-              "安装台事件台账包含分区、求解、回执、铺设、拆除和缺损记录", sorted(kinds))
+        events = get(url_i, "/api/state")[1].get("state", {})
+        event_kinds_before = {e["kind"] for e in get(url_i, "/api/install/events")[1].get("events", [])}
+        check({"zone_updated", "solve", "receipt_ingested", "laid", "removed", "defect"}
+              <= event_kinds_before,
+              "安装台事件台账包含分区、求解、回执、铺设、拆除和缺损记录", sorted(event_kinds_before))
+
+        # ===================================================================== #
+        # 退场实片返库、再制与来源核对（实片返库 -> 分次使用 -> 再制片再裁拼）
+        # ===================================================================== #
+        section("15. 安装台对真实拆下的实片办返库；同一拆除只入库一次，旧计划不能再放该片")
+        # A-L-01 is currently laid (section 7). Remove it for real so it can be returned.
+        remove_al = post(url_i, "/api/install/remove",
+                         {"piece_id": "A-L-01", "operator": "安装台-返库组",
+                          "reason": "退场纸毯完好部分返库", "occurred_at": "2026-12-07T16:00:00"})
+        check(remove_al[0] == 200 and remove_al[1].get("removal_event_id"),
+              "实际拆除已铺 A-L-01，取得拆除事件", remove_al[1])
+        removal_event_al = remove_al[1]["removal_event_id"]
+
+        # A piece with no removal cannot be returned.
+        not_removed = post(url_i, "/api/returns",
+                           {"return_id": "RET-BAD-NOT-REMOVED", "piece_id": "B-D-01"})
+        check(not_removed[0] == 409 and not_removed[1]["body"]["code"] == "not_actually_removed",
+              "未真实拆下的实片不能办返库", not_removed[1])
+
+        status, ret_al = post(url_i, "/api/returns", {
+            "return_id": "RET-A-L-01", "piece_id": "A-L-01",
+            "operator": "安装台-返库组", "reason": "完好 L 形返 A 站",
+            "occurred_at": "2026-12-07T16:05:00",
+        })
+        check(status == 200 and ret_al.get("status") == "accepted"
+              and ret_al["return_receipt"]["piece_id"] == "A-L-01",
+              "安装台向原制作站 A 交接 A-L-01，A 实际收下", ret_al)
+        snapshot_al = ret_al["return_receipt"]["physical_snapshot"]
+        check({tuple(c) for c in snapshot_al["cells"]} == {(0, 0), (1, 0), (0, 1)},
+              "首次返库以实际铺设留存的格形为准", snapshot_al["cells"])
+
+        # Same removal can only enter stock once, even with a new return id.
+        dup = post(url_i, "/api/returns",
+                   {"return_id": "RET-A-L-01-DUP", "piece_id": "A-L-01"})
+        check(dup[0] == 409 and dup[1]["body"]["code"] == "removal_already_returned",
+              "同一拆除只能返库一次", dup[1])
+        # Re-sending the same return id is idempotent.
+        replay_ret = post(url_i, "/api/returns",
+                          {"return_id": "RET-A-L-01", "piece_id": "A-L-01"})
+        check(replay_ret[0] == 200 and replay_ret[1].get("idempotent") is True,
+              "同号返库重送返回原结果（幂等）", replay_ret[1])
+
+        maker_ret = get(url_a, "/api/returns/RET-A-L-01")[1]["return"]
+        check(maker_ret["removal_event_id"] == removal_event_al
+              and {tuple(c) for c in maker_ret["available_cells"]}
+              == {(0, 0), (1, 0), (0, 1)},
+              "A 站按拆除事件和返库编号建立逐格库存", maker_ret["available_cells"])
+
+        # The old laying plan must not be able to bring the same physical piece back.
+        old_lay = post(url_i, "/api/install/lay", {
+            "plan_id": plan1_id,
+            "placement_id": placement_by_piece(plan1, "A-L-01")["placement_id"]})
+        check(old_lay[0] == 409 and old_lay[1]["body"]["code"] == "piece_returned_to_stock",
+              "返库后原铺设计划不能让 A-L-01 再次入场", old_lay[1])
+        solve_after_return = post(url_i, "/api/plans/solve",
+                                  {"claim_ids": [claim1_id, "C-2026-002", "C-2026-003"],
+                                   "create_plan": False})[1]["plan"]
+        included_ids = {x["piece_id"] for x in solve_after_return["eligibility"]["included"]}
+        check("A-L-01" not in included_ids,
+              "求解候选不含已返库 A-L-01，旧目录/旧计划不能重新可领",
+              solve_after_return["eligibility"])
+        catalog_a_now = get(url_a, "/api/catalog")[1]
+        check(all(p["piece_id"] != "A-L-01" for p in catalog_a_now["pieces"])
+              and any(r["piece_id"] == "A-L-01" for r in catalog_a_now["return_stock"]),
+              "A-L-01 离开正常目录，只在返库库存中可见")
+
+        # 制作站停机/答复丢失：安装台先登记返库，恢复后续办且仍只入库一次。
+        remove_bd = post(url_i, "/api/install/remove",
+                         {"piece_id": "B-D-01", "operator": "安装台-返库组",
+                          "reason": "B 站双格片返库", "occurred_at": "2026-12-07T16:10:00"})
+        check(remove_bd[0] == 200, "实际拆除 B-D-01 准备返 B 站", remove_bd[1])
+        node_b.stop()
+        check(request("GET", url_b + "/health", timeout=2)[0] == 0, "制作站 B 已停止")
+        pending_status, pending_ret = post(url_i, "/api/returns", {
+            "return_id": "RET-B-D-01", "piece_id": "B-D-01",
+            "operator": "安装台-返库组", "occurred_at": "2026-12-07T16:12:00"})
+        pending_inner = pending_ret.get("body") or pending_ret
+        check(pending_status == 502 and pending_inner.get("status") == "pending",
+              "B 不可达时返库交接保留为待续办，安装台不假装成功", pending_ret)
+        pending_row = get(url_i, "/api/returns/RET-B-D-01")[1]["return"]
+        check(pending_row["status"] == "pending" and pending_row["piece_id"] == "B-D-01",
+              "断线期间返库交接记录仍在安装台本地")
+        node_b.restart()
+        flush_status, flush_ret = post(url_i, "/api/returns/flush", {})
+        check(flush_status == 200 and "RET-B-D-01" in flush_ret.get("sent", []),
+              "B 恢复后续办成功，制作站实际收下", flush_ret)
+        accepted_row = get(url_i, "/api/returns/RET-B-D-01")[1]["return"]
+        check(accepted_row["status"] == "accepted", "续办后交接状态为 accepted")
+        maker_b_stock = get(url_b, "/api/returns/RET-B-D-01")[1]["return"]
+        check({tuple(c) for c in maker_b_stock["available_cells"]} == {(0, 0), (1, 0)},
+              "B 站按真实拆除建立逐格返库库存", maker_b_stock["available_cells"])
+        # Flushing/replaying again must not create a second stock entry.
+        again_flush = post(url_i, "/api/returns/flush", {})
+        check(len(get(url_b, "/api/returns")[1]["returns"]) == 1
+              and again_flush[1].get("sent", []) == [],
+              "续办重放不重复入库（同一拆除只入库一次）")
+
+        section("16. 模板事后修改不能改变已返库纸；返库快照保持原样")
+        # Tamper with the original template after the piece was returned.
+        tampered = next(t for t in studio_a_templates() if t["id"] == "T-A-L")
+        tampered = json.loads(json.dumps(tampered))
+        tampered["edge_colors"][0]["color"] = "tampered-after-return"
+        post(url_a, "/api/templates", tampered)
+        maker_ret_after = get(url_a, "/api/returns/RET-A-L-01")[1]["return"]
+        edge_colors = maker_ret_after["physical_snapshot"]["edge_colors"]
+        check(all(e["color"] != "tampered-after-return" for e in edge_colors),
+              "后来的模板修改不影响已返库实片的边色", edge_colors)
+
+        section("17. 制作站再制：从返库片裁连通格块、旋转平移、拼接，且逐格来源可核")
+        # Cut (0,0) out of the returned L. Its N/E become freshly cut edges;
+        # S/W stay inherited.  Produce a single-cell remade piece RM-MONO-1.
+        job1_payload = {
+            "job_id": "JOB-RM-1",
+            "inputs": [
+                {"kind": "block", "block_id": "lb1", "return_id": "RET-A-L-01",
+                 "cells": [[0, 0]], "transform": "identity"},
+            ],
+            "outputs": [
+                {"piece_id": "A-RM-MONO-1", "template_id": "T-RM-MONO-1",
+                 "allowed_transforms": ["identity", "rotate90", "rotate180", "rotate270"],
+                 "blocks": [{"block_id": "lb1", "anchor": [0, 0]}],
+                 "cut_edges": [
+                     {"cell": [0, 0], "side": "N", "color": "cut-slate"},
+                     {"cell": [0, 0], "side": "E", "color": "cut-slate"},
+                 ]},
+            ],
+            "occurred_at": "2026-12-07T16:20:00",
+        }
+        status, job1 = post(url_a, "/api/remakes", job1_payload)
+        check(status == 201 and job1["job"]["output_piece_ids"] == ["A-RM-MONO-1"],
+              "再制 JOB-RM-1 产出新编号实片 A-RM-MONO-1", job1.get("job"))
+        # Same id + same content returns the original result.
+        replay_job1 = post(url_a, "/api/remakes", job1_payload)
+        check(replay_job1[0] == 201 and replay_job1[1].get("idempotent") is True,
+              "同号同内容再制重送幂等返回原结果")
+        # Same id + changed content conflicts.
+        conflict_payload = json.loads(json.dumps(job1_payload))
+        conflict_payload["outputs"][0]["piece_id"] = "A-RM-CHANGED"
+        conflict_job = post(url_a, "/api/remakes", conflict_payload)
+        check(conflict_job[0] == 409 and conflict_job[1]["body"]["code"] == "idempotency_conflict",
+              "同号改内容的再制冲突，且不产生部分变更", conflict_job[1])
+
+        stock_after_job1 = get(url_a, "/api/returns/RET-A-L-01")[1]["return"]
+        check({tuple(c) for c in stock_after_job1["available_cells"]} == {(1, 0), (0, 1)}
+              and stock_after_job1["status"] == "partial",
+              "已耗用格从可用库存扣除，未用格保留原返库编号和坐标",
+              stock_after_job1["available_cells"])
+
+        prov1 = get(url_a, "/api/pieces/A-RM-MONO-1/provenance")[1]["provenance"]
+        check(prov1["cells"][0]["origin_piece_id"] == "A-L-01"
+              and prov1["cells"][0]["origin_return_id"] == "RET-A-L-01"
+              and prov1["cells"][0]["origin_cell"] == [0, 0],
+              "新片逐格来源指回最初返库片和基准格位", prov1["cells"])
+
+        # A second job uses the SAME return source with its remaining cells, this
+        # time rotating a connected two-cell block 90 degrees into another piece.
+        remaining_block_cells = [[0, 1], [1, 0]]
+        # (0,1)-(1,0) are only diagonally adjacent, so take them as two connected
+        # single-cell blocks spliced together, rotating one block 270 degrees so
+        # the two splice sides carry the same inherited colour (hatch-edge-neutral).
+        job2_payload = {
+            "job_id": "JOB-RM-2",
+            "inputs": [
+                {"kind": "block", "block_id": "lb2a", "return_id": "RET-A-L-01",
+                 "cells": [[0, 1]], "transform": "identity"},
+                {"kind": "block", "block_id": "lb2b", "return_id": "RET-A-L-01",
+                 "cells": [[1, 0]], "transform": "rotate270"},
+            ],
+            "outputs": [
+                {"piece_id": "A-RM-DOM-2", "template_id": "T-RM-DOM-2",
+                 "allowed_transforms": ["identity", "rotate180"],
+                 "blocks": [
+                     {"block_id": "lb2a", "anchor": [0, 0]},
+                     {"block_id": "lb2b", "anchor": [1, 0]},
+                 ],
+                 # Only the two lower S sides are freshly cut; every other outer
+                 # edge and the internal splice keep their inherited colours.
+                 "cut_edges": [
+                     {"cell": [0, 0], "side": "S", "color": "cut-slate"},
+                     {"cell": [1, 0], "side": "S", "color": "cut-slate"},
+                 ]},
+            ],
+            "occurred_at": "2026-12-07T16:35:00",
+        }
+        status, job2 = post(url_a, "/api/remakes", job2_payload)
+        check(status == 201 and job2["job"]["output_piece_ids"] == ["A-RM-DOM-2"],
+              "分次再制：用同一返库片剩余格旋转+拼接成新片 A-RM-DOM-2", job2.get("job"))
+        splice = job2["job"]["outputs"][0]["splices"]
+        check(splice and all(s["color_a"] == s["color_b"] for s in splice),
+              "拼接两侧边色一致", splice)
+        stock_after_job2 = get(url_a, "/api/returns/RET-A-L-01")[1]["return"]
+        check(stock_after_job2["available_cells"] == []
+              and stock_after_job2["status"] == "consumed",
+              "同一来源分次使用后全部格位实际耗用完毕", stock_after_job2)
+        # Every cell of the new domino traces back to the same original return.
+        prov2 = get(url_a, "/api/pieces/A-RM-DOM-2/provenance")[1]["provenance"]
+        origins2 = {(c["origin_piece_id"], tuple(c["origin_cell"])) for c in prov2["cells"]}
+        check(origins2 == {("A-L-01", (0, 1)), ("A-L-01", (1, 0))},
+              "拼接片每格都能核到最初返库片的对应基准格", origins2)
+
+        section("18. 再制片再次裁拼（多次裁分/旋转/拼接）与整片回炉、竞争领用隔离")
+        # Return the remade domino after it would be removed, then re-cut it.
+        # First it must exist in the normal catalogue and be solvable.
+        domino_piece = get(url_a, "/api/pieces/A-RM-DOM-2")[1]["piece"]
+        check(domino_piece["status"] == "remade"
+              and domino_piece["piece_kind"] == "remade",
+              "新编号再制片进入正常目录，状态为可领再制库存", domino_piece)
+        # Remade pieces join the existing solver/catalog with their real shape,
+        # outer colours and the orientations registered during remanufacture.
+        solve_with_remade = post(url_i, "/api/plans/solve",
+                                 {"claim_ids": [], "create_plan": False})[1]["plan"]
+        included_remade = {x["piece_id"]: x for x in
+                           solve_with_remade["eligibility"]["included"]
+                           if x["piece_id"] in {"A-RM-MONO-1", "A-RM-DOM-2"}}
+        check({"A-RM-MONO-1", "A-RM-DOM-2"} <= set(included_remade),
+              "再制新片以可领实片身份进入现有求解候选", included_remade)
+        domino_tpl = get(url_a, "/api/pieces/A-RM-DOM-2")[1]["piece"]["template"]
+        check(domino_tpl["allowed_transforms"] == ["identity", "rotate180"],
+              "再制片按登记的允许朝向（identity/rotate180）参加求解",
+              domino_tpl["allowed_transforms"])
+        # A competing claim may bind the remade piece; once bound it cannot be remade.
+        competing = post(url_i, "/api/claims", {
+            "claim_id": "C-COMPETE-RM", "target": "竞争领用方",
+            "items": [{"maker_id": "A", "piece_id": "A-RM-DOM-2"}]})
+        check(competing[0] == 201 and competing[1].get("ok") is True,
+              "再制库存片可被领单绑定", competing[1])
+        bound_remake = post(url_a, "/api/remakes", {
+            "job_id": "JOB-RM-BOUND",
+            "inputs": [{"kind": "whole_piece", "piece_id": "A-RM-DOM-2"}],
+            "outputs": [{"piece_id": "A-RM-NEVER", "template_id": "T-RM-NEVER",
+                         "blocks": [{"block_id": "whole-0", "anchor": [0, 0]}]}]})
+        check(bound_remake[0] == 409 and bound_remake[1]["body"]["code"] == "piece_claim_bound",
+              "领用绑定先办成后，该片不能再投入再制", bound_remake[1])
+
+        # Use the other remade piece (monomino, still unbound) as a whole-piece input.
+        # Direct recycle must account for every cell; the single cell goes to output.
+        whole_job = {
+            "job_id": "JOB-RM-WHOLE",
+            "inputs": [{"kind": "whole_piece", "piece_id": "A-RM-MONO-1", "block_id": "w1"}],
+            "outputs": [
+                {"piece_id": "A-RM-MONO-3", "template_id": "T-RM-MONO-3",
+                 "allowed_transforms": ["identity", "rotate90", "rotate180", "rotate270"],
+                 "blocks": [{"block_id": "w1", "anchor": [0, 0]}]},
+            ],
+            "occurred_at": "2026-12-07T17:00:00",
+        }
+        status, whole = post(url_a, "/api/remakes", whole_job)
+        check(status == 201 and whole["job"]["output_piece_ids"] == ["A-RM-MONO-3"],
+              "未绑定再制库存整片可直接回炉再制", whole.get("job"))
+        mono1 = get(url_a, "/api/pieces/A-RM-MONO-1")[1]["piece"]
+        check(mono1["status"] == "consumed",
+              "回炉后原再制片标记耗用，离开正常目录", mono1["status"])
+        prov3 = get(url_a, "/api/pieces/A-RM-MONO-3/provenance")[1]["provenance"]
+        chain_steps = prov3["cells"][0]["chain"]
+        check(prov3["cells"][0]["origin_piece_id"] == "A-L-01"
+              and len([s for s in chain_steps if s.get("job_id")]) == 2,
+              "经过两次再制后来源仍追溯到最初返库片 A-L-01", chain_steps)
+
+        section("19. 重启后来源与实际耗用记录可核；返库/再制台账持久化")
+        node_a.restart()
+        prov3_after = get(url_a, "/api/pieces/A-RM-MONO-3/provenance")[1]["provenance"]
+        check(prov3_after["cells"][0]["origin_return_id"] == "RET-A-L-01",
+              "A 站重启后逐格来源链仍在", prov3_after["cells"][0])
+        jobs_after = get(url_a, "/api/remakes")[1]["jobs"]
+        check({j["job_id"] for j in jobs_after} == {"JOB-RM-1", "JOB-RM-2", "JOB-RM-WHOLE"},
+              "A 站重启后再制登记台账仍在", [j["job_id"] for j in jobs_after])
+        returns_after = get(url_a, "/api/returns")[1]["returns"]
+        check(any(r["return_id"] == "RET-A-L-01" and r["status"] == "consumed"
+                  for r in returns_after),
+              "A 站重启后返库库存及耗用状态仍在", returns_after)
+        node_i.restart()
+        install_returns = get(url_i, "/api/returns")[1]["returns"]
+        check(any(r["return_id"] == "RET-A-L-01" and r["status"] == "accepted"
+                  for r in install_returns),
+              "安装台重启后返库交接记录仍在", install_returns)
+        # Replay the return after restart: still idempotent, still one stock entry.
+        replay_after_restart = post(url_i, "/api/returns",
+                                    {"return_id": "RET-A-L-01", "piece_id": "A-L-01"})
+        check(replay_after_restart[1].get("idempotent") is True,
+              "重启后重放返库仍幂等，不重复入库")
+
+        section("20. 事件台账与进程日志")
         for node in nodes:
             check(node.log_path.exists() and node.log_path.stat().st_size > 0,
                   f"{node.name} 日志已写入 {node.log_path.name}")

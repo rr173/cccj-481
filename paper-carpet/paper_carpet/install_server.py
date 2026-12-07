@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 from .db import SCHEMA_INSTALL, open_db
 from .http_common import HttpError, http_request, serve
+from .remanufacture import normalize_snapshot, placement_physical_snapshot, reconstruct_full_snapshot
 from .solver import solve_configuration
 
 
@@ -85,6 +86,16 @@ class InstallService:
             return 201, self.report_defect(payload)
         if route == "/api/install/events" and method == "GET":
             return 200, {"ok": True, "events": self.list_events()}
+        if route == "/api/returns" and method == "GET":
+            return 200, {"ok": True, "returns": self.list_returns()}
+        if route == "/api/returns" and method == "POST":
+            return self.create_return(payload)
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "returns" and method == "GET":
+            return 200, {"ok": True, "return": self.get_return(parts[2])}
+        if len(parts) == 5 and parts[0] == "api" and parts[1] == "returns" and parts[3] == "sync" and method == "POST":
+            return self.sync_return(parts[2])
+        if route == "/api/returns/flush" and method == "POST":
+            return self.flush_returns()
         return 404, {"ok": False, "error": f"unknown install route: {method} {route}"}
 
     # ---- makers and zones ----------------------------------------------------
@@ -187,6 +198,13 @@ class InstallService:
                     errors[mid] = error
         return catalogs, errors
 
+    def _returned_piece_ids(self) -> set[str]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT DISTINCT piece_id FROM return_handoffs WHERE status='accepted'"
+            ).fetchall()
+        return {r["piece_id"] for r in rows}
+
     def _defect_ids(self) -> set[str]:
         with self.lock:
             rows = self.conn.execute("SELECT DISTINCT piece_id FROM defect_reports").fetchall()
@@ -208,6 +226,7 @@ class InstallService:
     def build_candidates(self, claim_ids: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, str]]:
         catalogs, errors = self.fetch_catalogs()
         defect_ids = self._defect_ids()
+        returned_ids = self._returned_piece_ids()
         with self.lock:
             installed_rows = self.conn.execute(
                 "SELECT piece_id FROM placement_states WHERE state='laid'"
@@ -234,6 +253,10 @@ class InstallService:
                     reason = "defective"
                 elif pid in installed:
                     reason = "already_installed"
+                elif pid in returned_ids or piece.get("status") in {"returned", "consumed", "scrapped"}:
+                    # A returned/consumed physical piece can never re-enter through
+                    # an old plan; only a newly numbered remade piece is claimable.
+                    reason = "piece_returned_to_stock"
                 elif piece.get("status") in {"bound", "handed_over"} and piece.get("bound_claim_id"):
                     if piece["bound_claim_id"] not in claim_set:
                         reason = f"bound_to_other_claim:{piece['bound_claim_id']}"
@@ -473,6 +496,14 @@ class InstallService:
         occurred_at = str(payload.get("occurred_at") or now_iso())
         _, placement = self._find_plan_placement(plan_id, placement_id, piece_id)
         pid = placement["piece_id"]
+        if pid in self._returned_piece_ids():
+            raise HttpError(
+                409,
+                f"piece {pid} has been handed back to its maker after removal; the old laying plan "
+                "cannot bring the same physical piece back in. Only a newly numbered remade piece is "
+                "claimable.",
+                {"piece_id": pid, "code": "piece_returned_to_stock"},
+            )
 
         with self.lock:
             current = self.conn.execute("SELECT * FROM placement_states WHERE piece_id=?", (pid,)).fetchone()
@@ -585,6 +616,249 @@ class InstallService:
         return {"ok": True, "defect_id": defect_id, "piece_id": pid, "maker_notified": maker_notified,
                 "maker_error": maker_error, "laid_state_updated": bool(row)}
 
+    # ---- physical return-to-stock handoff ------------------------------------
+    def create_return(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Install table hands one actually-removed piece back to its own maker."""
+        return_id = str(payload.get("return_id") or "")
+        target_piece_id = str(payload.get("piece_id") or "")
+        operator = str(payload.get("operator") or "安装台返库员")
+        reason = str(payload.get("reason") or "退场完好部分返库")
+        occurred_at = str(payload.get("occurred_at") or now_iso())
+        if not return_id or not target_piece_id:
+            raise ValueError("return handoff requires return_id and piece_id")
+
+        with self.lock:
+            existing = self.conn.execute(
+                "SELECT * FROM return_handoffs WHERE return_id=?", (return_id,)
+            ).fetchone()
+            if existing:
+                return self._idempotent_return(existing)
+            # The same physical removal can only be returned once, regardless of id.
+            removed_row = self.conn.execute(
+                "SELECT * FROM placement_states WHERE piece_id=? AND state='removed'",
+                (target_piece_id,),
+            ).fetchone()
+            if not removed_row:
+                raise HttpError(
+                    409,
+                    f"piece {target_piece_id} has no actual removal record; only pieces really "
+                    "taken down can be handed back",
+                    {"piece_id": target_piece_id, "code": "not_actually_removed"},
+                )
+            duplicate_removal = self.conn.execute(
+                "SELECT return_id FROM return_handoffs WHERE removal_event_id=?",
+                (self._removal_event_id(removed_row),),
+            ).fetchone()
+            if duplicate_removal:
+                raise HttpError(
+                    409,
+                    f"the removal of {target_piece_id} was already returned under "
+                    f"{duplicate_removal['return_id']}; one removal enters stock only once",
+                    {"code": "removal_already_returned",
+                     "existing_return_id": duplicate_removal["return_id"]},
+                )
+            placement = json.loads(removed_row["placement_json"])
+            maker_id = removed_row["maker_id"]
+            removal_event_id = self._removal_event_id(removed_row)
+
+            maker = next((m for m in self.list_makers() if m["maker_id"] == maker_id), None)
+            if not maker:
+                raise HttpError(409, f"maker {maker_id} is not registered on this table")
+
+            # The immutable snapshot is the piece as it was really laid.  The
+            # placement stores seam/boundary segments; the maker template supplies
+            # the edges hidden on internal carpet seams.  Later template edits on
+            # the maker cannot change this because the maker re-verifies the
+            # returned snapshot against its own stored piece record.
+            allowed = (placement.get("allowed_rotations")
+                       or self._maker_allowed_transforms(maker_id, placement.get("template_id")))
+            snapshot = self._build_return_snapshot(maker, placement, allowed)
+
+            self.conn.execute(
+                "INSERT INTO return_handoffs(return_id, removal_event_id, maker_id, piece_id, "
+                "target_maker_id, physical_snapshot_json, status, operator, reason, occurred_at) "
+                "VALUES(?,?,?,?,?,?, 'pending', ?, ?, ?)",
+                (return_id, removal_event_id, maker_id, target_piece_id, maker_id,
+                 json.dumps(snapshot, ensure_ascii=False, sort_keys=True), operator, reason,
+                 occurred_at),
+            )
+            self.conn.commit()
+            row = self.conn.execute(
+                "SELECT * FROM return_handoffs WHERE return_id=?", (return_id,)
+            ).fetchone()
+
+        return self._deliver_return(row)
+
+    def _removal_event_id(self, removed_row: Any) -> str:
+        event = self.conn.execute(
+            "SELECT event_id FROM removal_events WHERE piece_id=? ORDER BY recorded_at DESC LIMIT 1",
+            (removed_row["piece_id"],),
+        ).fetchone()
+        return event["event_id"] if event else f"REMOVAL-{removed_row['piece_id']}"
+
+    def _maker_templates(self, maker: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        try:
+            _, body = http_request("GET", f"{maker['base_url']}/api/templates", timeout=8)
+            return {t.get("id"): t for t in body.get("templates", [])}
+        except HttpError:
+            return {}
+
+    def _maker_allowed_transforms(self, maker_id: str, template_id: str | None) -> list[str]:
+        if not template_id:
+            return ["identity", "rotate90", "rotate180", "rotate270"]
+        maker = next((m for m in self.list_makers() if m["maker_id"] == maker_id), None)
+        if maker:
+            tpl = self._maker_templates(maker).get(template_id)
+            if tpl:
+                return tpl.get("allowed_transforms") or ["identity", "rotate90",
+                                                          "rotate180", "rotate270"]
+        return ["identity", "rotate90", "rotate180", "rotate270"]
+
+    def _build_return_snapshot(self, maker: dict[str, Any], placement: dict[str, Any],
+                               allowed: list[str]) -> dict[str, Any]:
+        """Complete physical snapshot, filling seam-hidden edges from the template."""
+        partial = placement_physical_snapshot(placement, allowed)
+        template_id = placement.get("template_id")
+        template = self._maker_templates(maker).get(template_id)
+        if not template:
+            # Maker unreachable/template gone: return what the placement recorded.
+            return partial
+        try:
+            full = reconstruct_full_snapshot(
+                placement, template, str(placement.get("transform", "identity")),
+                tuple(placement.get("anchor", [0, 0])), allowed)
+        except (KeyError, ValueError):
+            return partial
+        # Keep any actually-laid segment colour authoritative where present.
+        full_edge = {(tuple(e["cell"]), e["side"]): e["color"] for e in full["edge_colors"]}
+        for edge in partial["edge_colors"]:
+            key = (tuple(edge["cell"]), edge["side"])
+            if key in full_edge and full_edge[key] != edge["color"]:
+                # The real laid segment wins over a stale template value.
+                full_edge[key] = edge["color"]
+        full["edge_colors"] = [
+            {"cell": list(cell), "side": side, "color": color}
+            for (cell, side), color in sorted(full_edge.items(),
+                                              key=lambda kv: (kv[0][0][1], kv[0][0][0], kv[0][1]))
+        ]
+        return normalize_snapshot(full)
+
+    def _idempotent_return(self, row: Any) -> tuple[int, dict[str, Any]]:
+        if row["status"] == "accepted":
+            receipt = json.loads(row["return_receipt_json"])
+            receipt["idempotent"] = True
+            return 200, {"ok": True, "idempotent": True, "return_receipt": receipt,
+                         "status": "accepted"}
+        # A previous attempt did not get the maker's acceptance; retry delivery.
+        return self._deliver_return(row)
+
+    def _deliver_return(self, row: Any) -> tuple[int, dict[str, Any]]:
+        return_id = row["return_id"]
+        maker = next((m for m in self.list_makers() if m["maker_id"] == row["target_maker_id"]), None)
+        snapshot = json.loads(row["physical_snapshot_json"])
+        maker_payload = {
+            "return_id": return_id,
+            "removal_event_id": row["removal_event_id"],
+            "piece_id": row["piece_id"],
+            "maker_id": row["maker_id"],
+            "physical_snapshot": snapshot,
+            "reason": row["reason"],
+            "operator": row["operator"],
+            "occurred_at": row["occurred_at"],
+        }
+        try:
+            status, body = http_request(
+                "POST", f"{maker['base_url']}/api/returns", maker_payload, timeout=10
+            )
+            receipt = body["return_receipt"]
+            with self.lock:
+                self.conn.execute(
+                    "UPDATE return_handoffs SET status='accepted', return_receipt_json=?, "
+                    "updated_at=datetime('now') WHERE return_id=?",
+                    (json.dumps(receipt, ensure_ascii=False, sort_keys=True), return_id),
+                )
+                self.conn.execute(
+                    "INSERT INTO event_log(kind,detail_json) VALUES(?,?)",
+                    ("returned", json.dumps({"return_id": return_id,
+                                             "removal_event_id": row["removal_event_id"],
+                                             "piece_id": row["piece_id"],
+                                             "maker_id": row["maker_id"]}, ensure_ascii=False)),
+                )
+                self.conn.commit()
+            return 200, {"ok": True, "idempotent": False, "status": "accepted",
+                         "return_receipt": receipt}
+        except HttpError as exc:
+            network_down = exc.status == 0
+            new_status = "pending" if network_down else "rejected"
+            with self.lock:
+                self.conn.execute(
+                    "UPDATE return_handoffs SET status=?, updated_at=datetime('now') "
+                    "WHERE return_id=?", (new_status, return_id))
+                self.conn.commit()
+            if network_down:
+                # Maker unreachable: the handoff stays pending and can be retried
+                # after the maker restarts; nothing entered stock yet.
+                return 502, {
+                    "ok": False, "status": "pending", "return_id": return_id,
+                    "error": str(exc),
+                    "note": "maker unreachable; the handoff is retained, retry /api/returns/flush",
+                }
+            # A definitive maker refusal (e.g. snapshot mismatch): nothing entered
+            # stock; correct and resend the same return_id.
+            return exc.status, {
+                "ok": False, "status": "rejected", "return_id": return_id,
+                "error": str(exc), "body": exc.body,
+                "note": "maker did not accept the handoff; retry the same return_id after correction",
+            }
+
+    def sync_return(self, return_id: str) -> tuple[int, dict[str, Any]]:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT * FROM return_handoffs WHERE return_id=?", (return_id,)
+            ).fetchone()
+        if not row:
+            raise HttpError(404, f"return {return_id} not found")
+        return self._deliver_return(row)
+
+    def flush_returns(self) -> tuple[int, dict[str, Any]]:
+        with self.lock:
+            # Only network-pending handoffs are auto-retried; a definitive maker
+            # rejection requires a corrected, re-signed request.
+            rows = self.conn.execute(
+                "SELECT return_id FROM return_handoffs WHERE status='pending' ORDER BY created_at"
+            ).fetchall()
+        sent, failed = [], []
+        for r in rows:
+            status, body = self.sync_return(r["return_id"])
+            if status == 200 and body.get("status") == "accepted":
+                sent.append(r["return_id"])
+            else:
+                failed.append({"return_id": r["return_id"], "error": body.get("error")})
+        return (200 if not failed else 502), {"ok": not failed, "sent": sent, "failed": failed}
+
+    def list_returns(self) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT return_id, removal_event_id, maker_id, piece_id, target_maker_id, status, "
+                "reason, occurred_at, updated_at FROM return_handoffs ORDER BY created_at"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_return(self, return_id: str) -> dict[str, Any]:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT * FROM return_handoffs WHERE return_id=?", (return_id,)
+            ).fetchone()
+        if not row:
+            raise HttpError(404, f"return {return_id} not found")
+        result = dict(row)
+        result["physical_snapshot"] = json.loads(result.pop("physical_snapshot_json"))
+        if result.get("return_receipt_json"):
+            result["return_receipt"] = json.loads(result.pop("return_receipt_json"))
+        else:
+            result.pop("return_receipt_json", None)
+        return result
+
     def list_events(self) -> list[dict[str, Any]]:
         with self.lock:
             rows = self.conn.execute("SELECT kind,detail_json,created_at FROM event_log ORDER BY id DESC LIMIT 200").fetchall()
@@ -615,6 +889,7 @@ class InstallService:
             "defects": defects,
             "recent_plans": plans,
             "claims": self.list_claims(),
+            "returns": self.list_returns(),
         }
 
 
