@@ -1,0 +1,174 @@
+==> Python compile
+==> Unit and service tests
+test_after_actual_removal_and_defect_exclusion_spare_is_used (test_geometry_solver.GeometrySolverTests.test_after_actual_removal_and_defect_exclusion_spare_is_used) ... ok
+test_defective_laid_piece_reports_manual_removal_and_gap (test_geometry_solver.GeometrySolverTests.test_defective_laid_piece_reports_manual_removal_and_gap) ... ok
+test_impossible_one_cell_returns_structured_no_solution (test_geometry_solver.GeometrySolverTests.test_impossible_one_cell_returns_structured_no_solution) ... ok
+test_initial_tiling_matches_frame_seams_and_uses_expected_pieces (test_geometry_solver.GeometrySolverTests.test_initial_tiling_matches_frame_seams_and_uses_expected_pieces) ... ok
+test_maintenance_overlap_with_laid_piece_requires_removal (test_geometry_solver.GeometrySolverTests.test_maintenance_overlap_with_laid_piece_requires_removal) ... ok
+test_one_physical_piece_cannot_be_selected_twice (test_geometry_solver.GeometrySolverTests.test_one_physical_piece_cannot_be_selected_twice) ... ok
+test_revised_hatch_preserves_laid_left_pieces_and_uses_rotation (test_geometry_solver.GeometrySolverTests.test_revised_hatch_preserves_laid_left_pieces_and_uses_rotation) ... ok
+test_templates_have_exact_outer_edge_colors (test_geometry_solver.GeometrySolverTests.test_templates_have_exact_outer_edge_colors) ... ok
+test_handoff_is_recorded_once_and_survives_process_restart (test_maker_service.MakerBindingTests.test_handoff_is_recorded_once_and_survives_process_restart) ... ok
+test_one_piece_binds_to_one_claim_target (test_maker_service.MakerBindingTests.test_one_piece_binds_to_one_claim_target) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.136s
+
+OK
+==> Real HTTP scenario (two makers + install, independent restarts)
+Run directory: /workspace/paper-carpet/data/scenario-runs/20261207-200611-897d28
+Maker A: http://127.0.0.1:37829  db=/workspace/paper-carpet/data/scenario-runs/20261207-200611-897d28/maker-a.sqlite3
+Maker B: http://127.0.0.1:42415  db=/workspace/paper-carpet/data/scenario-runs/20261207-200611-897d28/maker-b.sqlite3
+Install: http://127.0.0.1:36609  db=/workspace/paper-carpet/data/scenario-runs/20261207-200611-897d28/install.sqlite3
+
+==============================================================================
+1. 启动三家独立 SQLite/HTTP 进程并登记两家制作站模板、实片
+==============================================================================
+  ✅ PASS 制作站 A /health 可访问
+  ✅ PASS 制作站 B /health 可访问
+  ✅ PASS 安装台 /health 可访问
+  ✅ PASS A 登记模板 T-A-L
+  ✅ PASS A 登记模板 T-A-D
+  ✅ PASS A 登记实片 A-L-01
+  ✅ PASS A 登记实片 A-L-02
+  ✅ PASS A 登记实片 A-D-01
+  ✅ PASS A 登记实片 A-D-02
+  ✅ PASS B 登记模板 T-B-Q
+  ✅ PASS B 登记模板 T-B-D
+  ✅ PASS B 登记实片 B-Q-01
+  ✅ PASS B 登记实片 B-Q-02
+  ✅ PASS B 登记实片 B-D-01
+  ✅ PASS B 登记实片 B-D-02
+
+==============================================================================
+2. 两家制作站分别独立重启，自有数据库中的模板和实片仍在
+==============================================================================
+  ✅ PASS 重启 A 后仍有 2 模板、4 实片
+  ✅ PASS 重启 B 后仍有 2 模板、4 实片
+
+==============================================================================
+3. 安装区登记整数外框、检修空格和必须接续纹样边，求解首套配置
+==============================================================================
+  ✅ PASS 安装台登记初始分区 v1
+  ✅ PASS 首套求解完整覆盖
+  ✅ PASS 首套配置选用四家可领实片
+  ✅ PASS 首套格形、锚点和旋转方向与登记外框/接边一致
+  ✅ PASS 求解只生成计划；计划位置没有被当成已铺
+
+==============================================================================
+4. 为整套配置建立单个领用目标并绑定两家制作站实片
+==============================================================================
+  ✅ PASS 安装台创建 C-2026-001，并向 A/B 绑定所选实片
+  ✅ PASS 两张制作站领用回执分别绑定本站裁片
+  ✅ PASS 另一领单不能占用已绑定 A-L-01 的同一在手实片
+  ✅ PASS A-L-01 的唯一领用目标是 C-2026-001
+
+==============================================================================
+5. 安装台断线/停止期间，制作站仍凭领取单记录实际移交
+==============================================================================
+  ✅ PASS 安装台进程已停止（制作站无法回传）
+  ✅ PASS A 离线记录 C-2026-001 实际移交
+  ✅ PASS A 重送同一移交回执保持原移交
+  ✅ PASS B 离线记录 C-2026-001 实际移交
+  ✅ PASS B 重送同一移交回执保持原移交
+  ✅ PASS 安装台不可达时制作站补传失败但本地移交仍保留
+
+==============================================================================
+6. 重启安装台并独立重启 A；旧回执重送幂等，只承认精确实片
+==============================================================================
+  ✅ PASS 安装台重启后分区数据库仍在
+  ✅ PASS 安装台重启后 C-2026-001 绑定关系仍在
+  ✅ PASS A 重启后离线移交记录和精确裁片清单仍在
+  ✅ PASS A-L-01 重启后仍为已实际移交状态
+  ✅ PASS A 恢复连通后重送旧领用移交回执成功
+  ✅ PASS B 重送旧领用移交回执成功
+  ✅ PASS 再次向安装台重送旧回执返回幂等，不重复登记
+  ✅ PASS 再次向安装台重送旧回执返回幂等，不重复登记
+  ✅ PASS 安装台只保留两张旧回执，重放不产生新回执
+  ✅ PASS 旧回执保留的实际移交仍只对应最初四片
+
+==============================================================================
+7. 以安装台 /lay 事件登记真正铺设；计划位置不算已铺
+==============================================================================
+  ✅ PASS 台端登记实际铺设 A-L-01
+  ✅ PASS 台端登记实际铺设 A-D-01
+  ✅ PASS 重复铺设同一实片幂等
+  ✅ PASS 当前已铺集合只来自 /lay 记录
+
+==============================================================================
+8. 新增检修空格 (2,1)：保留已铺左片，只重排未铺右部并完整覆盖
+==============================================================================
+  ✅ PASS 检修口登记修订为 v2：新增整数空格 (2,1)
+  ✅ PASS 仅改未铺部分后得到完整补铺方案
+  ✅ PASS 重排方案把实际已铺两片作为固定约束
+  ✅ PASS 补铺选用备用 A-L-02(rotate180) 与旧单内 B-D-01
+  ✅ PASS A-L-02 翻转/旋转后恰好绕过新检修口
+  ✅ PASS B-D-01 继续覆盖右下双格并与固定片接边
+  ✅ PASS 为新增 A-L-02 建立 C-2026-002
+  ✅ PASS C-2026-002 只绑定新实片 A-L-02
+  ✅ PASS 旧 C-2026-001 中的 B-D-01 被识别为已绑定，不被第二张单重复占用
+  ✅ PASS A-L-02 向 C-2026-002 持有人完成移交
+  ✅ PASS 台端登记补铺 A-L-02
+  ✅ PASS 台端登记补铺 B-D-01
+  ✅ PASS 四块实际铺片覆盖修订后全部所需格
+  ✅ PASS 以台端已铺状态重算：无剩余格、无新计划
+
+==============================================================================
+9. 发现已铺 A-D-01 缺损：先报告需人工拆改片和缺口，不自动空出位置
+==============================================================================
+  ✅ PASS 缺损报告同时通知制作站 A
+  ✅ PASS 制作站 A 数据库把 A-D-01 标记为缺损
+  ✅ PASS 已铺缺损片存在时不伪装成可仅改未铺部分
+  ✅ PASS 报告需人工拆改的已铺片 A-D-01
+  ✅ PASS 报告拆改后暴露的缺口 (0,2)/(1,2)
+  ✅ PASS 缺损报告本身不移除铺设记录，位置仍被占用
+  ✅ PASS 只有调用 /remove 实际拆除才空出 A-D-01 的格位
+  ✅ PASS 对未处于已铺状态的 A-D-01 再拆除返回冲突，不能重复释放
+
+==============================================================================
+10. 实际拆除后重算，使用备用 A-D-02 补铺并恢复完整覆盖
+==============================================================================
+  ✅ PASS 拆除后可只补未铺缺口并完整覆盖
+  ✅ PASS 缺损旧片被排除，选用同模板备用实片 A-D-02
+  ✅ PASS A-D-02 回到左上角并匹配外框/必接边
+  ✅ PASS A-D-02 绑定第三个唯一领用目标
+  ✅ PASS A-D-02 移交 C-2026-003 持有人
+  ✅ PASS 登记 A-D-02 实际铺设
+  ✅ PASS 最终台端已铺集合为四块有效补铺片；A-D-01 仅保留拆除历史
+
+==============================================================================
+11. 登记扩大检修口修订：若压到已铺片，给出人工拆改冲突而不是自动改铺
+==============================================================================
+  ✅ PASS 登记压到已铺 A-D-02 的检修口修订
+  ✅ PASS 扩大检修口压到已铺片时报告需人工拆改 A-D-02
+  ✅ PASS 冲突单元格明确为新检修口 (0,2)
+  ✅ PASS 冲突修订未自动改写当前主分区或已铺状态
+
+==============================================================================
+12. 旧回执重放边界：幂等保留旧移交，但不能借旧单取得另一实片
+==============================================================================
+  ✅ PASS 旧 C-2026-001 回执再次重放仍幂等
+  ✅ PASS 旧 C-2026-001 回执再次重放仍幂等
+  ✅ PASS 用旧 C1 令牌/回执试图把另一实片 A-D-02 记到同一旧单被制作站拒绝
+  ✅ PASS 仅携带旧 C1 上下文求解时，A-D-02 因属于 C3 被排除
+  ✅ PASS 旧领用单的绑定/回执范围始终是最初四片，未被重放扩大
+
+==============================================================================
+13. 无解网格返回结构化冲突
+==============================================================================
+  ✅ PASS 登记单格无解测试分区
+  ✅ PASS 格形模板无法覆盖单格时返回 no_configuration 冲突
+  ✅ PASS 无解冲突包含缺口坐标 [[0,0]]
+
+==============================================================================
+14. 事件台账与进程日志
+==============================================================================
+  ✅ PASS 安装台事件台账包含分区、求解、回执、铺设、拆除和缺损记录
+  ✅ PASS maker-A 日志已写入 maker-a.log
+  ✅ PASS maker-B 日志已写入 maker-b.log
+  ✅ PASS install 日志已写入 install.log
+
+Scenario artifacts: /workspace/paper-carpet/data/scenario-runs/20261207-200611-897d28
+CHECK SUMMARY: 91 passed, 0 failed
+SCENARIO_PASS: two maker stations, independent restarts, offline handoff/receipt replay,
+               constrained replanning, real lay/remove and conflict reporting all verified.
