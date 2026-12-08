@@ -549,6 +549,74 @@ CREATE TABLE IF NOT EXISTS install_recall_isolations (
     last_sync_error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_install_recall_iso_case ON install_recall_isolations(case_id);
+
+-- 换场工单：同一安装台同时只有一份 active 工单；重启后按本表续办。
+CREATE TABLE IF NOT EXISTS changeover_orders (
+    order_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'published'
+        CHECK (status IN ('published', 'in_progress', 'completed', 'cancelled')),
+    plan_version INTEGER NOT NULL DEFAULT 1,
+    payload_json TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    completion_json TEXT,
+    operator TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    published_at TEXT,
+    completed_at TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 工单步骤：每次改目标重排生成新 version，旧未做步骤置 superseded；
+-- 进度只由当前 version 的第一个 pending 步骤向前推进。
+CREATE TABLE IF NOT EXISTS changeover_steps (
+    step_id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL
+        CHECK (kind IN ('remove_store', 'remove_out', 'lay_storage',
+                        'lay_incoming', 'dispatch_out')),
+    piece_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'done', 'superseded')),
+    planned_json TEXT NOT NULL,
+    confirm_id TEXT,
+    result_json TEXT,
+    operator TEXT,
+    confirmed_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (order_id, version, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_co_steps_order ON changeover_steps(order_id, version, seq);
+CREATE INDEX IF NOT EXISTS idx_co_steps_status ON changeover_steps(order_id, status);
+
+-- 工单暂存台账：每个实片在一个工单内的固定平放格位，取走前保留原位置。
+CREATE TABLE IF NOT EXISTS changeover_storage (
+    order_id TEXT NOT NULL,
+    piece_id TEXT NOT NULL,
+    slot_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'occupied' CHECK (status IN ('occupied', 'released')),
+    placed_step_id TEXT NOT NULL,
+    released_step_id TEXT,
+    placed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    released_at TEXT,
+    PRIMARY KEY (order_id, piece_id)
+);
+CREATE INDEX IF NOT EXISTS idx_co_storage_order ON changeover_storage(order_id, status);
+
+-- 换场运出台账：退场片直接运出与已暂存片不再留用的单独登记。
+CREATE TABLE IF NOT EXISTS changeover_outbound (
+    outbound_id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    step_id TEXT NOT NULL UNIQUE,
+    piece_id TEXT NOT NULL,
+    reason TEXT,
+    operator TEXT,
+    occurred_at TEXT,
+    recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_co_outbound_order ON changeover_outbound(order_id);
 """
 
 

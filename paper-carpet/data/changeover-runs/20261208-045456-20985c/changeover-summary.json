@@ -1,0 +1,11 @@
+{
+  "run_dir": "/workspace/paper-carpet/data/changeover-runs/20261208-045456-20985c",
+  "urls": {
+    "A": "http://127.0.0.1:60837",
+    "B": "http://127.0.0.1:42203",
+    "install": "http://127.0.0.1:53653"
+  },
+  "passed": 84,
+  "failed": 0,
+  "failures": []
+}

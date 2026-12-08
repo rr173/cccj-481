@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .db import SCHEMA_INSTALL, open_db
+from .changeover import ChangeoverManager, ChangeoverError
 from .http_common import HttpError, http_request, serve
 from .remanufacture import normalize_snapshot, placement_physical_snapshot, reconstruct_full_snapshot
 from .solver import solve_configuration
@@ -28,6 +29,7 @@ class InstallService:
         self.db_path = str(db_path)
         self.lock = threading.RLock()
         self.conn = open_db(self.db_path, SCHEMA_INSTALL)
+        self.changeovers = ChangeoverManager(self)
         for item in maker_args or []:
             if "=" not in item:
                 raise ValueError(f"--maker must look like id=http://host:port, got {item!r}")
@@ -109,6 +111,22 @@ class InstallService:
             return 200, self.confirm_recall_case(parts[2], payload)
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "recalls" and parts[3] == "isolations" and method == "POST":
             return 201, self.register_install_isolation(parts[2], payload)
+        # ---- changeover work orders (换场工单) ----
+        if route == "/api/changeovers/plan" and method == "POST":
+            return self.changeovers.preview(payload)
+        if route == "/api/changeovers" and method == "GET":
+            return 200, {"ok": True, "orders": self.changeovers.list_orders()}
+        if route == "/api/changeovers" and method == "POST":
+            return self.changeovers.create_order(payload)
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "changeovers" and method == "GET":
+            return 200, {"ok": True, "order": self.changeovers.get_order_view(parts[2])}
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "changeovers" and parts[3] == "replan" and method == "POST":
+            return self.changeovers.replan(parts[2], payload)
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "changeovers" and parts[3] == "cancel" and method == "POST":
+            return self.changeovers.cancel(parts[2], payload)
+        if (len(parts) == 6 and parts[0] == "api" and parts[1] == "changeovers"
+                and parts[3] == "steps" and parts[5] == "confirm" and method == "POST"):
+            return self.changeovers.confirm_step(parts[2], parts[4], payload)
         return 404, {"ok": False, "error": f"unknown install route: {method} {route}"}
 
     # ---- makers and zones ----------------------------------------------------
@@ -548,6 +566,8 @@ class InstallService:
         occurred_at = str(payload.get("occurred_at") or now_iso())
         _, placement = self._find_plan_placement(plan_id, placement_id, piece_id)
         pid = placement["piece_id"]
+        # 换场工单办理期间，普通铺片必须受工单顺序与占用约束。
+        self.changeovers.guard_ordinary_lay(pid)
         recall_excluded = self._recall_excluded_pieces()
         if pid in recall_excluded:
             raise HttpError(
@@ -616,6 +636,8 @@ class InstallService:
                 raise ValueError("remove requires piece_id or placement_id")
             if not row or row["state"] != "laid":
                 raise HttpError(409, "没有该实片的实际铺设记录；计划位置不能通过拆除释放")
+            # 换场工单办理期间，普通拆除必须按工单现行步骤确认。
+            self.changeovers.guard_ordinary_remove(row["piece_id"])
             placement = json.loads(row["placement_json"])
             event_id = f"REM-{uuid.uuid4().hex[:12]}"
             self.conn.execute(
@@ -686,6 +708,8 @@ class InstallService:
         occurred_at = str(payload.get("occurred_at") or now_iso())
         if not return_id or not target_piece_id:
             raise ValueError("return handoff requires return_id and piece_id")
+        # 换场工单办理期间，普通返库交接同样受工单顺序与占用约束。
+        self.changeovers.guard_ordinary_return(target_piece_id)
 
         with self.lock:
             existing = self.conn.execute(

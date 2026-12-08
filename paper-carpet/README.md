@@ -32,6 +32,7 @@ SQLite 数据库文件，可随时重启；安装台求解整数格拼接方案�
 | 隔离材料永久退出；结案需覆盖确认 + 交接查清 + 凭据齐备 | 隔离后实片 `status='isolated'`、返库格 `state='isolated'`，永久退出领用/铺设/再制/普通返库。`POST /api/recalls/{id}/close` 只在安装台已确认覆盖、无待隔离条目（报废格凭原记录交代）时结案，否则 409 并列出 `blockers`；开案/同步/隔离/结案全部幂等，答复丢失或进程重启后可续办，重送不多派一件、不覆盖已确认凭据。 |
 | 两家制作站、独立重启、已铺限制补铺的真实 HTTP 场景 | `scenario.py` 自动启动三个真实子进程、分配空闲端口、登记数据、重启 A/B/安装台、模拟断线移交、重放回执、铺设/拆除、改检修口、缺损替换、无解测试，并完整覆盖返库→分次再制→再制片再裁拼→整片回炉→竞争领用隔离；当前为 **132 项 HTTP 断言全部通过**。 |
 | 追缴真实 HTTP 场景：一笔来源分流到不同持有端 | `scenario_recall.py` 自动启动三进程：B 站 5 格实片返库后分流（再制片留站库存 / 两片铺到安装台 / 一格报废 / 一格留返库），断线开案、断线期间安装台真实拆除并发起返库、旧移交回执补传、返库续办按实际收下格跟踪、两端分别登记隔离、覆盖确认回执丢失续办、结案条件逐项验证；当前为 **112 项 HTTP 断言全部通过**。 |
+| 两场展览换场工单：目标落位/朝向、入口边、4×6 暂存格联合编排，按步办理、重启续办 | `paper_carpet/changeover.py` + `install_server.py` 的 `/api/changeovers*`：以实际已铺为起点分类保留/移位暂存/退场直运/暂存再用/新片移交；目标按登记格形外缘与可用朝向校验覆盖、外框、接边；每步校验沿裸露非检修格的共边可达（含门口直操作证据）；暂存仅直角旋转平放且每格一片，packing 与顺序联合搜索，错误暂存选位返回 `storage_packing_deadlock` 可核对受阻原因；确认在同一事务写铺拆台账+暂存+进度，重复/乱序/重启唯一实绩；一份 active 工单期间普通铺拆返库受守卫；支持缺损/追缴禁铺与从实际状态改目标重排。`scenario_changeover.py` 演示“静态布置成立但暂存位置选错即无解”并在 3/8 步途中重启续办，当前 **84 项 HTTP 断言全部通过**，另有 10 项 `tests/test_changeover.py`。 |
 
 ## 2. 目录
 
@@ -39,23 +40,28 @@ SQLite 数据库文件，可随时重启；安装台求解整数格拼接方案�
 paper-carpet/
 ├── scenario.py                     # 真实 HTTP 端到端场景（铺设/返库/再制）
 ├── scenario_recall.py              # 真实 HTTP 追缴场景（开案/断线/隔离/结案）
+├── scenario_changeover.py          # 真实 HTTP 换场工单场景（错误暂存位/重启续办）
 ├── run_scenario.sh                 # 运行铺设场景
-├── scripts/run_checks.sh           # 编译 + 单元测试 + 两个 HTTP 场景
+├── run_changeover.sh               # 运行换场工单场景
+├── scripts/run_checks.sh           # 编译 + 单元测试 + 三个 HTTP 场景
 ├── paper_carpet/
 │   ├── geometry.py                 # 整数格、D4 变换、模板校验、边 ID
 │   ├── solver.py                   # 精确覆盖/边匹配/续铺冲突求解器
+│   ├── changeover.py               # 换场工单：目标校验/通道可达/暂存 packing/顺序搜索/持久化
+│   ├── changeover_data.py          # 换场演示专用 5×3 谜题与颜色构件（可复跑数据）
 │   ├── remanufacture.py            # 实物快照、直角旋转、再制裁拼校验与来源链
 │   ├── recall.py                   # 追缴追溯：从基准格到当前去向（纯读取）
-│   ├── db.py                       # 三个独立 SQLite schema（含返库/再制/追缴迁移）
+│   ├── db.py                       # 三个独立 SQLite schema（含返库/再制/追缴/换场迁移）
 │   ├── http_common.py              # stdlib JSON HTTP 服务/客户端
 │   ├── maker_server.py             # 制作站进程（模板/实片/领单/移交/返库/再制/追缴）
-│   ├── install_server.py            # 安装台进程（分区/求解/领单/回执/铺拆/返库/追缴）
+│   ├── install_server.py            # 安装台进程（分区/求解/领单/回执/铺拆/返库/追缴/换场工单）
 │   └── scenario_data.py            # 两家工作室的模板、实片、分区数据
 └── tests/
     ├── test_geometry_solver.py     # 求解、旋转、缺损、拆除、无解测试
     ├── test_maker_service.py       # 唯一绑定、幂等移交、重启持久化测试
     ├── test_remanufacture.py       # 返库幂等、快照防篡改、裁拼/接边/回炉/来源链测试
-    └── test_recall.py              # 追缴开案/追溯/限制/隔离/结案/安装台暂停测试
+    ├── test_recall.py              # 追缴开案/追溯/限制/隔离/结案/安装台暂停测试
+    └── test_changeover.py          # 换场可达性/暂存死锁/幂等确认/重启续办/改目标重排/缺损拦截
 ```
 
 运行场景后会生成：
@@ -78,7 +84,8 @@ data/scenario-runs/<时间戳-随机>/
 ```bash
 cd /workspace/paper-carpet
 
-# 完整检查：编译、40 个单元/服务测试、132 项铺设场景断言 + 112 项追缴场景断言
+# 完整检查：编译、50 个单元/服务测试、132 项铺设场景断言 + 112 项追缴场景断言
+#           + 84 项换场工单场景断言（错误暂存位受阻 + 途中重启续办）
 ./scripts/run_checks.sh
 
 # 只运行真实 HTTP 铺设场景
@@ -88,11 +95,17 @@ python3 -u scenario.py
 
 # 只运行真实 HTTP 追缴场景
 python3 -u scenario_recall.py
+
+# 只运行换场工单场景（静态布置成立但暂存位置选错即无解；途中重启续办）
+./run_changeover.sh
+# 或
+python3 -u scenario_changeover.py
 ```
 
 成功结尾为：
 
 ```text
+Ran 50 tests ... OK
 CHECK SUMMARY: 132 passed, 0 failed
 SCENARIO_PASS: two maker stations, independent restarts, offline handoff/receipt replay,
                constrained replanning, real lay/remove and conflict reporting all verified.
@@ -101,6 +114,12 @@ SCENARIO_PASS: recall case opened on one return batch, material traced across
                remake/rotation/re-return to different holders, offline actions,
                late receipt replay, isolation at both ends and closing conditions
                all verified over real HTTP.
+CHECK SUMMARY: 84 passed, 0 failed
+CHANGEOVER_PASS: static target valid but a wrong storage slot choice is provably
+                infeasible (storage_packing_deadlock); the joint order of 8 steps
+                with reachability witnesses executed over real HTTP, survived an
+                install-process restart mid-order, stayed idempotent on replay and
+                finished with ledger/storage/progress aligned to the same actions.
 ```
 
 也可以单独运行测试：
@@ -198,6 +217,15 @@ python3 -m paper_carpet.install_server \
 | `POST /api/recalls/{id}/confirm` | 确认覆盖：之后不再为受影响片新办普通返库；回执推送制作站可续办 |
 | `POST /api/recalls/{id}/isolations` | 台端核实实物后登记隔离（仍铺着的须先实际拆除；交接未查清 409） |
 | `POST /api/recalls/flush` | 补传未成功的确认回执与隔离登记 |
+| `POST /api/changeovers/plan` | 换场干跑编排：校验目标/实物/移交/规则，联合搜索次序与暂存位；返回 `feasible`、`steps[]`（含每步路径证据）、`blockers[]`，不写库 |
+| `GET /api/changeovers` | 列出换场工单及各版本步骤计数 |
+| `POST /api/changeovers` | 创建并发布换场工单；无解返回 409 + `blockers`（如 `storage_packing_deadlock`），不产生工单、不改实绩；同 `order_id` 同内容重放幂等 |
+| `GET /api/changeovers/{order_id}` | 工单视图：状态/进度/现行步骤/全部步骤与结果/暂存台账/运出台账/完工核对/原始请求 |
+| `POST /api/changeovers/{order_id}/steps/{step_id}/confirm` | 确认唯一现行步骤并在同一事务写入铺/拆台账、暂存占用或释放、运出登记、进度推进；重复确认幂等返回同一实绩，乱序/旧版本步骤 409 |
+| `POST /api/changeovers/{order_id}/replan` | 改目标后从当前实际铺设+实际暂存重排未做工作，沿用本单出入口与暂存区；成功则新 `plan_version` 步骤取代旧未做步骤，失败则旧步骤继续有效 |
+| `POST /api/changeovers/{order_id}/cancel` | 取消工单（不改动已发生实绩），解除普通铺拆/返库约束 |
+
+换场工单办理期间（`published`/`in_progress`），同一安装台只允许一份 active 工单；普通 `POST /api/install/lay`、`/api/install/remove`、`/api/returns` 对工单范围内动作一律返回 409 `changeover_order_active` 并指出现行步骤，铺拆台账只能由步骤确认写入；工单完成或取消后约束解除。
 
 ## 6. 分区与模板 JSON 示例
 
@@ -441,6 +469,113 @@ POST /api/recalls/RC-2026-001/close             （制作站）
 6. 开案、同步、确认、隔离、结案全部幂等；答复丢失或进程重启后经
    `/api/recalls/{id}/sync` 与 `/api/recalls/flush` 续办，重送不多派一件、
    不覆盖已确认凭据。
+
+## 12. 换场工单：两场展览之间的换场编排与续办
+
+`paper_carpet/changeover.py` 在安装台现有 SQLite/HTTP 服务上增加一份持久化的
+**换场工单**。它以安装台 `placement_states` 中 `state='laid'` 的实际已铺记录为
+唯一起点，把经办人给出的目标分区、每张目标实片的落位与朝向、可进出边界单位边、
+后场可用暂存整数格，联合编排成“一次只处理一张片”的步骤序列，并把每步的实际动作
+写回既有铺拆台账。
+
+### 12.1 规则落点
+
+| 需求 | 实现 |
+| --- | --- |
+| 目标分区 + 每片落位/朝向 + 入口边 + 暂存格 | `POST /api/changeovers` 请求体 `zone` / `targets[]` / `entry_edges[]` / `storage`；展区 bounds 每维 ≤12，暂存格包围盒 ≤4×6。 |
+| 原位同姿态片直接保留 | 目标展开后的格集与逐外边色图与台账铺设记录完全一致时分类 `kept`，不生成步骤、不占动作额度。 |
+| 移位留用片先拆后暂存、再铺到目标 | 分类 `moves`，生成 `remove_store` + `lay_storage` 两步；暂存位由 packing 搜索联合分配。 |
+| 退场片拆下直接运出 | 分类 `exits`，单步 `remove_out`：写 `removal_events`/`placement_states='removed'`，并在 `changeover_outbound` 登记一条直接运出。 |
+| 已暂存片不再留用须单独登记运出 | 改目标重排时分类 `dispatch`，生成 `dispatch_out` 步：释放暂存格并写 `changeover_outbound`。 |
+| 新进场片须有安装台可核对的实物移交 | 非已铺/非暂存的目标片分类 `incoming`，必须出现在安装台 `receipts.piece_ids_json` 或 `claim_pieces.binding_status='handed'` 中，否则 `incoming_handover_missing` 阻塞。 |
+| 用已登记实片格形/外缘/可用朝向检查目标 | 实片记录取两家制作站实时目录与 `catalog_cache` 快照中的模板（`shape`/`edge_colors`/`allowed_transforms`）；目标朝向必须在登记可用朝向内；目标布置逐边校验覆盖、外框色、共边同色、必接边落在两片之间。 |
+| 通道可达性 | 每个拆/铺步在其模拟时刻计算 `W = 应铺格 − 检修格 − 当前实片占用 − 本步所占格`；入口边本身是操作片周长边时 `mode:"door"` 门口操作，否则从入口内侧格在 W 上 BFS 到与操作位共边的格，步骤蓝图携带 `access.path` 证据。 |
+| 暂存平放规则 | 仅允许 `identity/rotate90/rotate180/rotate270`（不翻面、正面朝上），展开格必须全部落在 `storage.cells` 内；每格至多一片，packing 回溯保证所有移位片槽位互不重叠；槽位随工单固定，取走前保留。 |
+| 联合安排顺序与暂存位置 | 先做暂存 packing（支持经办人 `storage_assignments` 选位钉死，钉位非法或把其余片逼入死路返回 `storage_pin_unfit`/`storage_packing_deadlock`），再在Hall 状态上做带可达性的 DFS 顺序搜索（门口优先、短路径优先、拆先于铺），产出确定序列。 |
+| ≤8 张移动/进场/退场、≤12×12、暂存≤4×6 | 超限分别返回 `too_many_actionable_pieces`/`zone_too_large`/`storage_grid_too_large`。 |
+| 无解给可核对原因并保留实绩 | 干跑与发布均返回 `blockers[]`（码 + 明细 + 诊断）；发布无解时返回 409 且不写工单、不写台账；被拒的错误选位不改变任何已铺/暂存实绩。 |
+| 逐步确认、台账/暂存/进度同一次动作 | `POST .../steps/{id}/confirm` 在同一把服务锁、同一 SQLite 事务内完成铺/拆事件写入、`placement_states` 翻转、`changeover_storage` 占用/释放、`changeover_outbound` 登记、步骤置 done 与进度推进；响应回带 `result`（事件 ID、格、槽位）与下一现行步骤。 |
+| 重启/丢答复/重复/乱序 | 全部状态在 SQLite；新进程 `InstallService` 直接读库续办。已 done 步骤重复确认（含不同 `confirm_id` 冲突）幂等返回原结果；只能确认当前 version 的第一个 pending 步骤，未来步 `step_out_of_order`，旧版本步 `step_superseded`。 |
+| 同一安装台一份换场；普通铺拆/返库受约束 | 存在 `published/in_progress` 工单时，第二份发布 409 `active_changeover_exists`；普通 `/api/install/lay`、`/api/install/remove`、`/api/returns` 对该台调用一律 409 `changeover_order_active` 并回带现行步骤；工单 completed/cancelled 后解除。 |
+| 缺损/追缴禁铺规则延续 | 编排期排除缺损/追缴片作为新铺设；确认铺设步前再次实时核对 `defect_reports` 与追缴案件，命中则 409 `piece_defective`/`recall_hold` 且整笔确认回滚、步骤仍 pending；已铺/已暂存实物与台账原样保留。 |
+| 改目标从当前实际重排 | `POST .../replan` 以当前 `placement_states='laid'` 与 `changeover_storage.status='occupied'` 为新起点，沿用原单 `entry_edges` 与 `storage`；成功则 `plan_version+1`、旧 pending 步骤置 `superseded`、插入新版本步骤；失败返回 409 且旧现行步骤继续有效。 |
+
+### 12.2 请求 JSON 示例
+
+```json
+POST /api/changeovers
+{
+  "order_id": "CO-2026-1208-01",
+  "operator": "换场经办-林砚",
+  "zone": {
+    "zone_id": "co-new-hall",
+    "bounds": {"min_x": 0, "min_y": 0, "max_x": 4, "max_y": 2},
+    "outer_frame": {"edges": [ {"cell": [0,0], "side": "S", "color": "co-indigo"} ]},
+    "maintenance_cells": [],
+    "mandatory_seams": [ {"cell": [3,0], "side": "N"} ]
+  },
+  "targets": [
+    {"piece_id": "CO-K1", "transform": "identity", "anchor": [3, 1]},
+    {"piece_id": "CO-M1", "transform": "rotate90", "anchor": [0, 1]},
+    {"piece_id": "CO-N1", "transform": "identity", "anchor": [2, 0]}
+  ],
+  "entry_edges": [
+    {"cell": [0, 0], "side": "S"},
+    {"cell": [4, 0], "side": "S"}
+  ],
+  "storage": {"cells": [[0,0],[1,0],[0,1],[1,1],[0,2],[1,2],[0,3],[1,3]]},
+  "storage_assignments": {
+    "CO-M1": {"transform": "identity", "anchor": [0, 2]}
+  }
+}
+```
+
+`storage_assignments` 可省略——省略时由 packing 搜索给每片分配槽位；
+保留它就表示经办人手动指定暂存位置，编排器必须在该钉位下找到完整次序，
+否则返回可核对的受阻原因。先调 `POST /api/changeovers/plan` 可以只干跑不落库。
+
+办理循环（步骤 ID 与现行步骤以 `GET /api/changeovers/{id}` 为准）：
+
+```bash
+curl -s -X POST http://127.0.0.1:18200/api/changeovers/CO-2026-1208-01/steps/CO-2026-1208-01-v1-S01/confirm \
+  -H 'Content-Type: application/json' \
+  -d '{"operator":"换场班组-赵","confirm_id":"CONF-S01"}'
+# 答复丢失就原样重发同一 confirm_id / 同一 step：返回 idempotent:true 与同一事件 ID
+```
+
+### 12.3 可复跑 HTTP 示例：`scenario_changeover.py`
+
+`./run_changeover.sh`（或 `python3 -u scenario_changeover.py`）自动启动 A/B 两个
+制作站与一个安装台真实进程、分配空闲端口、使用 `data/changeover-runs/<时间戳-随机>/`
+下的独立 SQLite，并完成 **84 项 HTTP 断言**。演示谜题是一个 5×3 展厅：
+
+- 旧展五片铺满 15 格：`CO-K1`（2×2，东北，目标中同姿态保留）、`CO-M1`（L，
+  西南门 D1 边）、`CO-M2`（L，中南）、`CO-M3`（双格，东南门 D2 边）、
+  `CO-X1`（三格直条，北排，退场）；新片 `CO-N1`（三格直条）先在 A 站移交、
+  回执摄入安装台。
+- 后场暂存是 4×6 格网内的一个 **2×4 共 8 格**条台，三片移位片格形面积合计
+  3+3+2=8， packing 是紧约束。经办人把 `CO-M1` 手动钉在
+  `identity@[0,2]`（占 `{(0,2),(0,3),(1,2)}`，单看合法）后，剩余 5 格无法
+  同时平放第二个 L 与双格片 → `POST /api/changeovers/plan` 与发布都返回
+  `storage_packing_deadlock`，并带回钉位、全部暂存格和其余片的合法槽位数；
+  此时目标静态布置的覆盖/外框/接边/朝向/移交检查全部通过（断言无规则类阻塞），
+  被拒发布不产生工单、旧展五片实绩不变。
+- 去掉错误钉位后系统联合编排给出 8 步：S01 门口拆 M1 入槽 → S02 门口拆 M3
+  入槽 → S03 经 M1 空出的 `(0,0)→(1,0)` 步行拆 M2 入槽 → S04 在 D1 门口
+  把 M2 铺到新位 → S05 经 D2 走廊拆 X1 直接运出 → S06 因 D1 被新铺 M2
+  挡住而改走 D2 长路径铺 M1 → S07 铺 M3 → S08 在 D2 门口铺新片 N1。
+- 场景在确认 S01–S03 后**杀掉并重启安装台进程**（同一 `--db` 与 `--maker`
+  参数，制作站不重启），验证进度仍为 3/8、现行步骤仍是 S04、暂存台账保留；
+  重启前后重发 S03 确认均幂等返回同一拆除事件；乱序确认在重启前后都被 409 拒绝。
+- 续办至完工后核对：台端已铺恰为目标五片且落位/朝向逐格一致，X1 为 removed，
+  三个暂存槽全部 released，运出台账仅 X1 一条；既有 `/api/plans/solve`
+  按实际已铺重算 `co-new-hall` 返回 `complete:true` 且无剩余片；完工后再次
+  重启工单仍 completed，同 `order_id` 重放发布幂等返回已完工工单。
+
+单元测试 `tests/test_changeover.py`（10 项）另覆盖：4×6 暂存边界、门口/步行/
+无路可达、错误钉位死锁与钉位越界、完整工单+重启+幂等+台账一致性、单一 active
+工单与普通端点守卫、`replan` 从实际暂存重排并取代旧步骤、途中缺损拦截铺设且
+不写台账、缺移交回执阻塞。
 
 ## 9. 设计边界
 
