@@ -33,13 +33,17 @@ CREATE TABLE IF NOT EXISTS pieces (
     studio_id TEXT NOT NULL,
     template_id TEXT NOT NULL,
     serial TEXT NOT NULL UNIQUE,
-    status TEXT NOT NULL DEFAULT 'registered' CHECK (status IN ('registered', 'bound', 'handed_over')),
+    status TEXT NOT NULL DEFAULT 'registered' CHECK (status IN ('registered', 'bound', 'handed_over',
+        'returned', 'remade', 'consumed', 'scrapped', 'isolated')),
     condition TEXT NOT NULL DEFAULT 'ok' CHECK (condition IN ('ok', 'defective')),
     bound_claim_id TEXT,
     bound_target TEXT,
     receipt_token TEXT,
     defect_reason TEXT,
     defect_at TEXT,
+    piece_kind TEXT NOT NULL DEFAULT 'original',
+    origin_return_id TEXT,
+    physical_snapshot_json TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -89,7 +93,7 @@ CREATE TABLE IF NOT EXISTS return_stock (
     provenance_json TEXT NOT NULL,
     return_receipt_json TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'in_stock'
-        CHECK (status IN ('in_stock', 'consumed', 'scrapped', 'partial')),
+        CHECK (status IN ('in_stock', 'consumed', 'scrapped', 'partial', 'isolated')),
     occurred_at TEXT NOT NULL,
     received_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -97,11 +101,12 @@ CREATE INDEX IF NOT EXISTS idx_return_stock_piece ON return_stock(piece_id);
 CREATE INDEX IF NOT EXISTS idx_return_stock_removal ON return_stock(removal_event_id);
 
 -- 返库片按“原返库编号 + 基准格位”记账，每格只能耗用或报废一次。
+-- 追缴隔离的格永久退出可裁库存（isolated）。
 CREATE TABLE IF NOT EXISTS return_cells (
     return_id TEXT NOT NULL,
     cell_x INTEGER NOT NULL,
     cell_y INTEGER NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('available', 'consumed', 'scrapped')),
+    state TEXT NOT NULL CHECK (state IN ('available', 'consumed', 'scrapped', 'isolated')),
     remake_job_id TEXT,
     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (return_id, cell_x, cell_y)
@@ -157,10 +162,83 @@ CREATE TABLE IF NOT EXISTS piece_provenance (
     PRIMARY KEY (piece_id, output_cell_x, output_cell_y)
 );
 CREATE INDEX IF NOT EXISTS idx_provenance_origin ON piece_provenance(origin_piece_id);
+
+-- 追缴案件：以本站一笔最初返库编号 + 基准格坐标开案。
+CREATE TABLE IF NOT EXISTS recall_cases (
+    case_id TEXT PRIMARY KEY,
+    studio_id TEXT NOT NULL,
+    origin_return_id TEXT NOT NULL,
+    cells_json TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+    case_version INTEGER NOT NULL DEFAULT 1,
+    payload_hash TEXT NOT NULL DEFAULT '',
+    trace_json TEXT NOT NULL DEFAULT '{}',
+    install_case_status TEXT NOT NULL DEFAULT 'unconfirmed'
+        CHECK (install_case_status IN ('unconfirmed', 'confirmed')),
+    install_confirmed_at TEXT,
+    sync_status TEXT NOT NULL DEFAULT 'pending',
+    synced_at TEXT,
+    last_sync_error TEXT,
+    request_hash TEXT NOT NULL,
+    opened_by TEXT,
+    opened_at TEXT NOT NULL,
+    closed_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 追缴条目：问题材料当前去向（返库格 / 整片 / 历史报废凭据），随台账刷新。
+CREATE TABLE IF NOT EXISTS recall_items (
+    case_id TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    holder TEXT,
+    piece_id TEXT,
+    return_id TEXT,
+    cell_x INTEGER,
+    cell_y INTEGER,
+    source_cells_json TEXT NOT NULL DEFAULT '[]',
+    hit_reason TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    first_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (case_id, item_key)
+);
+CREATE INDEX IF NOT EXISTS idx_recall_items_piece ON recall_items(piece_id);
+
+-- 隔离登记凭据：按 isolation_id 幂等，重送不覆盖已确认凭据。
+CREATE TABLE IF NOT EXISTS recall_isolations (
+    isolation_id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    piece_id TEXT,
+    return_id TEXT,
+    cell_x INTEGER,
+    cell_y INTEGER,
+    operator TEXT,
+    note TEXT,
+    source TEXT NOT NULL DEFAULT 'maker',
+    occurred_at TEXT NOT NULL,
+    recorded_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (case_id, item_key)
+);
+
+-- 案件生命周期事件台账（重启后可核对）。
+CREATE TABLE IF NOT EXISTS recall_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_recall_events_case ON recall_events(case_id);
 """
 
 # Pieces table evolved to carry remade pieces and their physical provenance.
-PIECES_NEW_STATUS = "('registered', 'bound', 'handed_over', 'returned', 'remade', 'consumed', 'scrapped')"
+# 'isolated' marks recall-isolated material that permanently left normal flows.
+PIECES_NEW_STATUS = "('registered', 'bound', 'handed_over', 'returned', 'remade', 'consumed', 'scrapped', 'isolated')"
 PIECES_ADDED_COLUMNS = {
     "piece_kind": "TEXT NOT NULL DEFAULT 'original'",
     "origin_return_id": "TEXT",
@@ -182,7 +260,7 @@ def _migrate_maker_pieces(conn: sqlite3.Connection) -> None:
     check_row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='pieces'"
     ).fetchone()
-    if check_row and "'returned'" not in (check_row["sql"] or ""):
+    if check_row and "'isolated'" not in (check_row["sql"] or ""):
         needs_rebuild = True
     for name, decl in add_columns:
         conn.execute(f"ALTER TABLE pieces ADD COLUMN {name} {decl}")
@@ -220,6 +298,74 @@ def _migrate_maker_pieces(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_pieces_claim ON pieces(bound_claim_id);
         CREATE INDEX IF NOT EXISTS idx_pieces_template ON pieces(template_id);
         """
+    )
+
+def _migrate_check_constraint(conn: sqlite3.Connection, table: str, marker: str,
+                              create_sql: str, copy_columns: str,
+                              index_sql: str = "") -> None:
+    """Rebuild ``table`` when its CHECK constraint predates ``marker``."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
+    if not row or marker in (row["sql"] or ""):
+        return
+    conn.executescript(
+        f"""
+        ALTER TABLE {table} RENAME TO {table}_legacy;
+        {create_sql}
+        INSERT INTO {table}({copy_columns}) SELECT {copy_columns} FROM {table}_legacy;
+        DROP TABLE {table}_legacy;
+        {index_sql}
+        """
+    )
+
+
+def _migrate_maker_return_cells(conn: sqlite3.Connection) -> None:
+    _migrate_check_constraint(
+        conn, "return_cells", "'isolated'",
+        """
+        CREATE TABLE return_cells (
+            return_id TEXT NOT NULL,
+            cell_x INTEGER NOT NULL,
+            cell_y INTEGER NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('available', 'consumed', 'scrapped', 'isolated')),
+            remake_job_id TEXT,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (return_id, cell_x, cell_y)
+        );
+        """,
+        "return_id, cell_x, cell_y, state, remake_job_id, updated_at",
+        "CREATE INDEX IF NOT EXISTS idx_return_cells_state ON return_cells(state);",
+    )
+
+
+def _migrate_maker_return_stock(conn: sqlite3.Connection) -> None:
+    _migrate_check_constraint(
+        conn, "return_stock", "'isolated'",
+        """
+        CREATE TABLE return_stock (
+            return_id TEXT PRIMARY KEY,
+            removal_event_id TEXT NOT NULL UNIQUE,
+            studio_id TEXT NOT NULL,
+            piece_id TEXT NOT NULL,
+            maker_id TEXT NOT NULL,
+            origin_kind TEXT NOT NULL CHECK (origin_kind IN ('original', 'remade')),
+            physical_snapshot_json TEXT NOT NULL,
+            provenance_json TEXT NOT NULL,
+            return_receipt_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'in_stock'
+                CHECK (status IN ('in_stock', 'consumed', 'scrapped', 'partial', 'isolated')),
+            occurred_at TEXT NOT NULL,
+            received_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """,
+        "return_id, removal_event_id, studio_id, piece_id, maker_id, origin_kind, "
+        "physical_snapshot_json, provenance_json, return_receipt_json, status, "
+        "occurred_at, received_at",
+        """
+        CREATE INDEX IF NOT EXISTS idx_return_stock_piece ON return_stock(piece_id);
+        CREATE INDEX IF NOT EXISTS idx_return_stock_removal ON return_stock(removal_event_id);
+        """,
     )
 
 SCHEMA_INSTALL = """
@@ -370,6 +516,39 @@ CREATE TABLE IF NOT EXISTS return_handoffs (
 );
 CREATE INDEX IF NOT EXISTS idx_return_handoffs_piece ON return_handoffs(piece_id);
 CREATE INDEX IF NOT EXISTS idx_return_handoffs_maker ON return_handoffs(target_maker_id);
+
+-- 安装台收到的追缴案件：按配置的制作站接收，确认后覆盖才算被承认。
+CREATE TABLE IF NOT EXISTS install_recall_cases (
+    case_id TEXT NOT NULL,
+    maker_id TEXT NOT NULL,
+    case_version INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'received' CHECK (status IN ('received', 'confirmed')),
+    received_at TEXT NOT NULL DEFAULT (datetime('now')),
+    confirmed_at TEXT,
+    confirm_operator TEXT,
+    ack_status TEXT NOT NULL DEFAULT 'pending',
+    acked_at TEXT,
+    last_ack_error TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (maker_id, case_id)
+);
+
+-- 安装台登记的实物隔离：核实后登记，同步到制作站可断线续办。
+CREATE TABLE IF NOT EXISTS install_recall_isolations (
+    isolation_id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    maker_id TEXT NOT NULL,
+    piece_id TEXT NOT NULL,
+    operator TEXT,
+    note TEXT,
+    occurred_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    sync_status TEXT NOT NULL DEFAULT 'pending',
+    synced_at TEXT,
+    last_sync_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_install_recall_iso_case ON install_recall_isolations(case_id);
 """
 
 
@@ -384,6 +563,8 @@ def open_db(path: str | Path, schema: str) -> sqlite3.Connection:
     conn.executescript(schema)
     if schema is SCHEMA_MAKER:
         _migrate_maker_pieces(conn)
+        _migrate_maker_return_cells(conn)
+        _migrate_maker_return_stock(conn)
     conn.commit()
     return conn
 

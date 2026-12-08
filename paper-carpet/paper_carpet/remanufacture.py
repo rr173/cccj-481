@@ -322,6 +322,15 @@ def validate_remake_job(
                     f"remade piece {piece_id} is already bound to a claim; it cannot be remade",
                     status=409, code="piece_claim_bound",
                     detail={"piece_id": piece_id, "bound_claim_id": piece.get("bound_claim_id")})
+            if piece.get("status") != "remade":
+                # Only in-stock remade inventory can be a whole-piece input.  A
+                # returned piece's material lives in return_cells (using it here
+                # too would double-count), and consumed/scrapped/isolated pieces
+                # have permanently left the inventory.
+                raise RemakeError(
+                    f"whole-piece input {piece_id} is not in-stock remade inventory "
+                    f"(status={piece.get('status')})",
+                    status=409, code="input_not_remade_stock")
             if piece_id in whole_input_pieces:
                 raise RemakeError(f"whole piece {piece_id} listed twice", code="duplicate_input")
             whole_input_pieces.add(piece_id)

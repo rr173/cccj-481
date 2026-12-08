@@ -10,6 +10,21 @@ test_revised_hatch_preserves_laid_left_pieces_and_uses_rotation (test_geometry_s
 test_templates_have_exact_outer_edge_colors (test_geometry_solver.GeometrySolverTests.test_templates_have_exact_outer_edge_colors) ... ok
 test_handoff_is_recorded_once_and_survives_process_restart (test_maker_service.MakerBindingTests.test_handoff_is_recorded_once_and_survives_process_restart) ... ok
 test_one_piece_binds_to_one_claim_target (test_maker_service.MakerBindingTests.test_one_piece_binds_to_one_claim_target) ... ok
+test_confirm_blocks_new_normal_return_but_allows_prior_ones (test_recall.InstallRecallCaseTests.test_confirm_blocks_new_normal_return_but_allows_prior_ones) ... ok
+test_ingest_is_idempotent_and_version_ordered (test_recall.InstallRecallCaseTests.test_ingest_is_idempotent_and_version_ordered) ... ok
+test_ingest_rejects_unconfigured_maker (test_recall.InstallRecallCaseTests.test_ingest_rejects_unconfigured_maker) ... ok
+test_install_isolation_requires_removed_piece_and_clear_handover (test_recall.InstallRecallCaseTests.test_install_isolation_requires_removed_piece_and_clear_handover) ... ok
+test_received_case_pauses_lay_and_claim (test_recall.InstallRecallCaseTests.test_received_case_pauses_lay_and_claim) ... ok
+test_case_survives_process_restart (test_recall.MakerRecallCaseTests.test_case_survives_process_restart) ... ok
+test_close_requires_install_confirmation_then_succeeds (test_recall.MakerRecallCaseTests.test_close_requires_install_confirmation_then_succeeds) ... ok
+test_handed_over_piece_isolated_only_at_holding_end (test_recall.MakerRecallCaseTests.test_handed_over_piece_isolated_only_at_holding_end) ... ok
+test_maker_isolation_idempotent_and_permanent (test_recall.MakerRecallCaseTests.test_maker_isolation_idempotent_and_permanent) ... ok
+test_open_case_blocks_bind_handoff_and_remake_of_involved_material (test_recall.MakerRecallCaseTests.test_open_case_blocks_bind_handoff_and_remake_of_involved_material) ... ok
+test_open_case_idempotent_and_content_conflict (test_recall.MakerRecallCaseTests.test_open_case_idempotent_and_content_conflict) ... ok
+test_open_case_rejects_unknown_return_and_cell (test_recall.MakerRecallCaseTests.test_open_case_rejects_unknown_return_and_cell) ... ok
+test_open_case_traces_every_cell_to_current_whereabouts (test_recall.MakerRecallCaseTests.test_open_case_traces_every_cell_to_current_whereabouts) ... ok
+test_return_of_involved_piece_moves_item_to_received_cells (test_recall.MakerRecallCaseTests.test_return_of_involved_piece_moves_item_to_received_cells) ... ok
+test_returned_remade_piece_cannot_be_whole_piece_input (test_recall.MakerRecallCaseTests.test_returned_remade_piece_cannot_be_whole_piece_input) ... ok
 test_remade_return_keeps_orientation_colors_and_source_chain (test_remanufacture.RemadePieceReturnTests.test_remade_return_keeps_orientation_colors_and_source_chain) ... ok
 test_remade_return_rejects_tampered_snapshot (test_remanufacture.RemadePieceReturnTests.test_remade_return_rejects_tampered_snapshot) ... ok
 test_block_must_be_connected (test_remanufacture.RemakeJobTests.test_block_must_be_connected) ... ok
@@ -27,14 +42,14 @@ test_wrong_maker_and_bad_snapshot_rejected (test_remanufacture.ReturnStockTests.
 test_full_snapshot_recovers_seam_hidden_edges (test_remanufacture.SnapshotReconstructionTests.test_full_snapshot_recovers_seam_hidden_edges) ... ok
 
 ----------------------------------------------------------------------
-Ran 25 tests in 0.645s
+Ran 40 tests in 1.302s
 
 OK
 ==> Real HTTP scenario (two makers + install, independent restarts)
-Run directory: /workspace/paper-carpet/data/scenario-runs/20261207-225637-7675e8
-Maker A: http://127.0.0.1:32967  db=/workspace/paper-carpet/data/scenario-runs/20261207-225637-7675e8/maker-a.sqlite3
-Maker B: http://127.0.0.1:46605  db=/workspace/paper-carpet/data/scenario-runs/20261207-225637-7675e8/maker-b.sqlite3
-Install: http://127.0.0.1:42467  db=/workspace/paper-carpet/data/scenario-runs/20261207-225637-7675e8/install.sqlite3
+Run directory: /workspace/paper-carpet/data/scenario-runs/20261208-022210-1fd9c5
+Maker A: http://127.0.0.1:48949  db=/workspace/paper-carpet/data/scenario-runs/20261208-022210-1fd9c5/maker-a.sqlite3
+Maker B: http://127.0.0.1:42999  db=/workspace/paper-carpet/data/scenario-runs/20261208-022210-1fd9c5/maker-b.sqlite3
+Install: http://127.0.0.1:38643  db=/workspace/paper-carpet/data/scenario-runs/20261208-022210-1fd9c5/install.sqlite3
 
 ==============================================================================
 1. 启动三家独立 SQLite/HTTP 进程并登记两家制作站模板、实片
@@ -248,7 +263,199 @@ Install: http://127.0.0.1:42467  db=/workspace/paper-carpet/data/scenario-runs/2
   ✅ PASS maker-B 日志已写入 maker-b.log
   ✅ PASS install 日志已写入 install.log
 
-Scenario artifacts: /workspace/paper-carpet/data/scenario-runs/20261207-225637-7675e8
+Scenario artifacts: /workspace/paper-carpet/data/scenario-runs/20261208-022210-1fd9c5
 CHECK SUMMARY: 132 passed, 0 failed
 SCENARIO_PASS: two maker stations, independent restarts, offline handoff/receipt replay,
                constrained replanning, real lay/remove and conflict reporting all verified.
+==> Real HTTP recall scenario (追缴办理：开案/断线/隔离/结案)
+Run directory: /workspace/paper-carpet/data/scenario-runs/20261208-022215-recall-5978d1
+Maker A: http://127.0.0.1:44553  db=/workspace/paper-carpet/data/scenario-runs/20261208-022215-recall-5978d1/maker-a.sqlite3
+Maker B: http://127.0.0.1:35663  db=/workspace/paper-carpet/data/scenario-runs/20261208-022215-recall-5978d1/maker-b.sqlite3
+Install: http://127.0.0.1:39383  db=/workspace/paper-carpet/data/scenario-runs/20261208-022215-recall-5978d1/install.sqlite3
+
+==============================================================================
+R1. 启动三进程，登记模板实片，求解并铺设首套配置（B-X-01 + A-L-01）
+==============================================================================
+  ✅ PASS A 登记模板 T-AL
+  ✅ PASS A 登记模板 T-AL2
+  ✅ PASS A 登记实片 A-L-01
+  ✅ PASS A 登记实片 A-L-02
+  ✅ PASS B 登记模板 T-BX
+  ✅ PASS B 登记实片 B-X-01
+  ✅ PASS 安装台登记追缴演示展区
+  ✅ PASS 首套配置唯一解：B-X-01 + A-L-01
+  ✅ PASS A-L-01 以 rotate180 铺展区右侧
+  ✅ PASS 创建 C-2026-101 并绑定两片
+  ✅ PASS A 记录 C-2026-101 实际移交
+  ✅ PASS B 记录 C-2026-101 实际移交
+  ✅ PASS 台端登记实际铺设 A-L-01
+  ✅ PASS 台端登记实际铺设 B-X-01
+
+==============================================================================
+R2. B-X-01 拆除返库：一笔来源（RET-B-X-01，5 个基准格）
+==============================================================================
+  ✅ PASS 实际拆除 B-X-01
+  ✅ PASS B-X-01 返库，B 站实际收下 RET-B-X-01
+  ✅ PASS 返库库存按基准格记账（5 格可裁）
+
+==============================================================================
+R3. 同一笔返库分流到不同持有端：再制三件新片 + 一格报废 + 一格留库
+==============================================================================
+  ✅ PASS JOB-B1：格(0,0)→B-RM-1（留 B 站库存），格(1,0) 同作业报废
+  ✅ PASS JOB-B1 重送幂等，不重复耗用
+  ✅ PASS JOB-B2：格(2,0)→B-RM-2（原外边 S/E/N 保留，裁开 W 录色）
+  ✅ PASS JOB-B3：格(1,1)→B-RM-3（原外边 N/E 保留，裁开 S/W 录色）
+  ✅ PASS 分流后只剩基准格 (0,1) 可裁，其余已耗用/报废
+  ✅ PASS B-RM-2 逐格来源指回 RET-B-X-01 基准格 (2,0)
+
+==============================================================================
+R4. 补铺方案：A-L-02 + B-RM-2 + B-RM-3 填满左侧洞，C-2026-102 领用
+==============================================================================
+  ✅ PASS 补铺唯一解：A-L-02 + B-RM-2 + B-RM-3
+  ✅ PASS 已铺 A-L-01 保持固定约束
+  ✅ PASS 创建 C-2026-102 绑定三片
+  ✅ PASS A-L-02 移交 C-2026-102 持有人
+  ✅ PASS B-RM-2/B-RM-3 移交 C-2026-102 持有人（回执暂不补传）
+  ✅ PASS 台端登记实际铺设 A-L-02
+  ✅ PASS 台端登记实际铺设 B-RM-2
+  ✅ PASS 台端登记实际铺设 B-RM-3
+  ✅ PASS 四片实铺覆盖整个展区
+
+==============================================================================
+R5. 登记未涉及材料：同模板 B-X-02、邻片同款 A-D-01
+==============================================================================
+  ✅ PASS B 登记同模板备用片 B-X-02
+  ✅ PASS A 登记未涉及双格片 A-D-01
+
+==============================================================================
+R6. 断线开案：B 站以 RC-2026-001 + RET-B-X-01 五个基准格登记追缴
+==============================================================================
+  ✅ PASS 安装台已停止（断线）
+  ✅ PASS B 站开案 RC-2026-001
+  ✅ PASS 安装台不可达，案件同步保留为待补传
+  ✅ PASS 开案即列出四笔实际隔离待办（两个持有端）
+  ✅ PASS 待办按持有端分流：B 站库存 / 安装台 / B 站返库格
+  ✅ PASS 已报废格 (1,0) 凭 JOB-B1 原记录交代，无需隔离
+  ✅ PASS 开案即显示覆盖未确认
+  ✅ PASS 基准格 (2,0) 去向可逐格核对：RET-B-X-01 → JOB-B2 → B-RM-2
+  ✅ PASS 已转入后继的格不再派给历史父片（追缴命中新片而非旧返库格）
+  ✅ PASS 开案重送幂等，不多派一件
+  ✅ PASS 同案件号改内容开案冲突
+
+==============================================================================
+R7. 开案后制作站立即停止：领单绑定、新移交、再制普通耗用/报废
+==============================================================================
+  ✅ PASS 所涉实片 B-RM-1 停止领单绑定
+  ✅ PASS 所涉实片 B-RM-1 停止新移交
+  ✅ PASS 所涉返库格 (0,1) 拦住再制普通耗用
+  ✅ PASS 所涉实片 B-RM-1 拦住整片回炉
+  ✅ PASS 仅同模板的 B-X-02 不受牵连，正常绑定
+  ✅ PASS 未涉及的 A-D-01 正常绑定（未涉及材料按原流程办理）
+
+==============================================================================
+R8. 断线期间安装台按已知状态工作：真实拆除 B-RM-2 并发起返库
+==============================================================================
+  ✅ PASS 制作站 B 已停止
+  ✅ PASS 安装台重启后尚不知晓案件（各自按已知案件状态工作）
+  ✅ PASS 确认前发生的真实拆除：B-RM-2 拆下（事后仍然有效）
+  ✅ PASS B 不可达：B-RM-2 返库交接保留为待续办（交接未查清）
+
+==============================================================================
+R9. 恢复：案件同步到安装台，旧移交回执补传保留为历史
+==============================================================================
+  ✅ PASS B 站重启后案件与四笔待办仍在
+  ✅ PASS 案件补传安装台成功
+  ✅ PASS 安装台已接收尚未确认：仍显示覆盖未确认
+  ✅ PASS 安装台案件视图列出受影响实片
+  ✅ PASS 较晚才传到的旧 C-2026-102 移交回执补传成功
+  ✅ PASS 旧回执保留为历史：C-2026-102 三片全部记为已移交
+  ✅ PASS 旧回执重送幂等，不重复登记
+
+==============================================================================
+R10. 接收案件即暂停：已铺片不被自动移走，受影响片不能再铺/再领
+==============================================================================
+  ✅ PASS 暂停不把已铺片自动移走：B-RM-3 仍为固定已铺片
+  ✅ PASS 补铺方案不能占用已铺片 (1,1) 的位置
+  ✅ PASS 受影响待铺片从备选中排除
+  ✅ PASS 旧方案不能再据此铺设受影响片 B-RM-2
+  ✅ PASS 旧目录/新领单不能再领用受影响片 B-RM-1
+
+==============================================================================
+R11. 交接未查清：任何一端都不能把在途材料当成已隔离
+==============================================================================
+  ✅ PASS B-RM-2 返库交接未查清，安装台不能登记隔离
+  ✅ PASS B-RM-2 不在制作站手中，制作站也不能当成已隔离
+  ✅ PASS B-RM-3 仍铺在地上：须先实际拆除才能确认隔离
+
+==============================================================================
+R12. 此前开始的返库续办完成：按制作站实际收下的返库格跟踪
+==============================================================================
+  ✅ PASS 断线前开始的返库交接续办完成（确认前开始，允许完成）
+  ✅ PASS B 站实际收下 B-RM-2 实物，按返库格 (0,0) 记账
+  ✅ PASS 整片条目转为历史去向（材料已转入后继条目）
+  ✅ PASS 新待办：追缴到 RET-B-RM-2 的 (0,0) 格（按实际收下的返库格跟踪）
+  ✅ PASS 案件版本随去向变化升级
+  ✅ PASS 更新后的案件再同步安装台
+  ✅ PASS 安装台按新版本案件工作
+
+==============================================================================
+R13. 安装台持有端：实际拆除后登记隔离，断线续办同步回制作站
+==============================================================================
+  ✅ PASS 实际拆除 B-RM-3（确认前的拆除仍然有效）
+  ✅ PASS 安装台核实实物后登记隔离；制作站不可达时同步保留待续办
+  ✅ PASS 恢复后补传隔离登记到制作站
+  ✅ PASS B-RM-3 隔离凭据同步回制作站，条目转为已隔离
+  ✅ PASS 制作站台账：B-RM-3 永久标记隔离
+  ✅ PASS 隔离登记重送幂等，不覆盖已确认凭据
+
+==============================================================================
+R14. 制作站持有端：核实实物后逐笔登记隔离
+==============================================================================
+  ✅ PASS 登记隔离 B-RM-1（制作站库存整片）
+  ✅ PASS 登记隔离 RET-B-X-01 基准格 (0,1)（追缴到格）
+  ✅ PASS 登记隔离 RET-B-RM-2 基准格 (0,0)（返库续办收到的实物）
+  ✅ PASS 制作站隔离重送幂等
+  ✅ PASS 同一隔离号不能改派另一条目
+  ✅ PASS 全部待办清零：四笔隔离 + 一笔历史报废凭据
+  ✅ PASS 实绩凭据齐备：4 笔隔离登记 + 1 笔报废台账
+
+==============================================================================
+R15. 覆盖未确认不能结案；安装台确认（回执丢失可续办）
+==============================================================================
+  ✅ PASS 制作站账面已无待办，但安装台尚未确认覆盖：不能结案
+  ✅ PASS 案件必须显示覆盖未确认（即使制作站账面已找不到待办）
+  ✅ PASS 安装台确认覆盖；制作站不可达，确认回执保留待续办
+  ✅ PASS 确认重送幂等
+  ✅ PASS 制作站重启后重新同步案件
+  ✅ PASS 制作站经同步得知安装台已确认覆盖
+  ✅ PASS 安装台补传确认回执（重送幂等）
+
+==============================================================================
+R16. 确认后：不再为受影响片新办普通返库；结案
+==============================================================================
+  ✅ PASS 确认后不再为受影响片 B-RM-3 新办普通返库
+  ✅ PASS 覆盖已确认 + 交接已查清 + 凭据齐备：制作站结案
+  ✅ PASS 结案重送幂等
+  ✅ PASS 制作站重启后结案状态仍在
+
+==============================================================================
+R17. 隔离材料永久退出；未涉及材料原流程；历史记录保留原样
+==============================================================================
+  ✅ PASS 已隔离 B-RM-1 永久退出领用
+  ✅ PASS 已隔离返库格 (0,1) 永久退出再制
+  ✅ PASS 已隔离 B-RM-3 永久退出铺设
+  ✅ PASS 返库台账保留隔离/报废终态
+  ✅ PASS 同模板 B-X-02 不受牵连，正常移交
+  ✅ PASS 相邻展区的 A-D-01 不受牵连，正常移交
+  ✅ PASS 旧领单 C-2026-101 保持原样
+  ✅ PASS 铺设/拆除事件台账完整保留
+  ✅ PASS 再制台账保留原样（含被拦阻失败不记账）
+  ✅ PASS 结案后逐格去向仍可核对
+  ✅ PASS 案件生命周期事件台账完整
+
+Scenario artifacts: /workspace/paper-carpet/data/scenario-runs/20261208-022215-recall-5978d1
+CHECK SUMMARY: 112 passed, 0 failed
+SCENARIO_PASS: recall case opened on one return batch, material traced across
+               remake/rotation/re-return to different holders, offline actions,
+               late receipt replay, isolation at both ends and closing conditions
+               all verified over real HTTP.

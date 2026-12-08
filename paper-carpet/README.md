@@ -24,28 +24,38 @@ SQLite 数据库文件，可随时重启；安装台求解整数格拼接方案�
 | 每格只能耗用或报废一次，失败整体回滚 | 返库片按“返库编号+基准格位”逐格记账（`return_cells`），再制在单条 SQLite 事务内把格位置为 `consumed/scrapped`；同号同内容幂等、同号改内容 409。任一校验失败都不扣任何材料、不登记任何产出。未用格可继续按原编号坐标裁取，或在本次明确报废；整片回炉时未进入输出的格必须明确报废。 |
 | 领单绑定先办成则不能再制，回炉片不可重复领用 | 已 `bound/handed_over` 的再制库存片不能作为再制输入（409 `piece_claim_bound`）；回炉耗用的原片状态变 `consumed/scrapped` 并离开目录，安装台求解和 `/lay` 都以 `piece_returned_to_stock` 排除，旧交接、旧目录、旧计划都无法让已耗材料重新可领。 |
 | 逐格来源可跨多次裁分/旋转/拼接核对 | 每个新编号实片在 `piece_provenance` 按输出格记录最初返库片、基准格位和完整变换链；再制片再次裁拼或整片回炉时链条继续追加，重启后 `GET /api/pieces/{id}/provenance` 与 `remake_consumptions` 台账仍可核对。 |
+| 追缴办理：从问题格开案，追到实物，登记隔离，满足条件结案 | 制作站 `POST /api/recalls` 以案件号 + 本站一笔最初返库编号 + 基准格坐标开案；`paper_carpet/recall.py` 沿 `return_cells`/`remake_consumptions`/`piece_provenance`/再返库记录追溯每格当前去向：可裁返库料追缴到格，含问题格的成品（站库存/已绑定/已移交/已铺）整片追缴，已报废格凭 `remake_consumptions` 原记录交代；已转入后继的格不再派给历史父片，仅同模板或相邻实片不受牵连。 |
+| 开案即停：领单绑定、新移交、再制普通耗用/报废 | 制作站在 `bind_claim`/`record_handoff`/`register_remake` 中检查未结案件持有（`recall_hold` 409）；未涉及材料（同模板备用片、相邻片、其他返库）仍按原流程办理。 |
+| 安装台接收并确认案件；待铺受影响片排除，旧目录/旧领单/旧方案不能再领用或铺设 | 安装台 `POST /api/recalls/ingest` 按 `(maker_id, case_id)` 与案件版本幂等接收；接收即暂停：`build_candidates`/`record_lay`/`create_claim` 排除受影响片；已铺片保持固定约束，暂停不自动移走已铺片、补铺方案也不占用其位置。`POST /api/recalls/{case_id}/confirm` 确认覆盖后，`create_return` 拒办受影响片的新普通返库（409），此前开始的返库交接仍走 `sync/flush` 续办完成。 |
+| 两端断线各按已知案件状态工作；确认前真实铺拆有效；旧回执保留为历史 | 案件通知、确认回执、隔离登记都是幂等事件，断线时各记各账，恢复后经 `/api/recalls/{id}/sync`、`/api/recalls/flush` 续办；安装台确认前发生的真实铺设/拆除仍是事实，较晚才到的旧移交回执照常幂等入库。安装台未确认时，案件 `coverage.install_status` 恒为 `unconfirmed`——即使制作站账面已找不到待办。 |
+| 查询案件列出隔离待办、持有端/待核交接、实绩凭据；持有端核实后登记隔离 | `GET /api/recalls/{case_id}` 返回 `todos`（按持有端给出办理动作）、`handovers_pending`、`credentials`（隔离登记 + 报废台账 + 已收返库）、逐格 `trace` 与 `closable` 结案条件。制作站 `POST /api/recalls/{id}/isolations` 登记本站实物；安装台 `POST /api/recalls/{id}/isolations` 登记台端实物（仍铺着的须先实际拆除，返库交接未查清时 409），再幂等同步回制作站。交接未查清时任何一端都不能当成已隔离。 |
+| 隔离材料永久退出；结案需覆盖确认 + 交接查清 + 凭据齐备 | 隔离后实片 `status='isolated'`、返库格 `state='isolated'`，永久退出领用/铺设/再制/普通返库。`POST /api/recalls/{id}/close` 只在安装台已确认覆盖、无待隔离条目（报废格凭原记录交代）时结案，否则 409 并列出 `blockers`；开案/同步/隔离/结案全部幂等，答复丢失或进程重启后可续办，重送不多派一件、不覆盖已确认凭据。 |
 | 两家制作站、独立重启、已铺限制补铺的真实 HTTP 场景 | `scenario.py` 自动启动三个真实子进程、分配空闲端口、登记数据、重启 A/B/安装台、模拟断线移交、重放回执、铺设/拆除、改检修口、缺损替换、无解测试，并完整覆盖返库→分次再制→再制片再裁拼→整片回炉→竞争领用隔离；当前为 **132 项 HTTP 断言全部通过**。 |
+| 追缴真实 HTTP 场景：一笔来源分流到不同持有端 | `scenario_recall.py` 自动启动三进程：B 站 5 格实片返库后分流（再制片留站库存 / 两片铺到安装台 / 一格报废 / 一格留返库），断线开案、断线期间安装台真实拆除并发起返库、旧移交回执补传、返库续办按实际收下格跟踪、两端分别登记隔离、覆盖确认回执丢失续办、结案条件逐项验证；当前为 **112 项 HTTP 断言全部通过**。 |
 
 ## 2. 目录
 
 ```text
 paper-carpet/
-├── scenario.py                     # 真实 HTTP 端到端场景（入口）
-├── run_scenario.sh                 # 运行场景
-├── scripts/run_checks.sh           # 编译 + 单元测试 + HTTP 场景
+├── scenario.py                     # 真实 HTTP 端到端场景（铺设/返库/再制）
+├── scenario_recall.py              # 真实 HTTP 追缴场景（开案/断线/隔离/结案）
+├── run_scenario.sh                 # 运行铺设场景
+├── scripts/run_checks.sh           # 编译 + 单元测试 + 两个 HTTP 场景
 ├── paper_carpet/
 │   ├── geometry.py                 # 整数格、D4 变换、模板校验、边 ID
 │   ├── solver.py                   # 精确覆盖/边匹配/续铺冲突求解器
 │   ├── remanufacture.py            # 实物快照、直角旋转、再制裁拼校验与来源链
-│   ├── db.py                       # 三个独立 SQLite schema（含返库/再制迁移）
+│   ├── recall.py                   # 追缴追溯：从基准格到当前去向（纯读取）
+│   ├── db.py                       # 三个独立 SQLite schema（含返库/再制/追缴迁移）
 │   ├── http_common.py              # stdlib JSON HTTP 服务/客户端
-│   ├── maker_server.py             # 制作站进程（模板/实片/领单/移交/返库/再制）
-│   ├── install_server.py            # 安装台进程（分区/求解/领单/回执/铺设拆除/返库交接）
+│   ├── maker_server.py             # 制作站进程（模板/实片/领单/移交/返库/再制/追缴）
+│   ├── install_server.py            # 安装台进程（分区/求解/领单/回执/铺拆/返库/追缴）
 │   └── scenario_data.py            # 两家工作室的模板、实片、分区数据
 └── tests/
     ├── test_geometry_solver.py     # 求解、旋转、缺损、拆除、无解测试
     ├── test_maker_service.py       # 唯一绑定、幂等移交、重启持久化测试
-    └── test_remanufacture.py       # 返库幂等、快照防篡改、裁拼/接边/回炉/来源链测试
+    ├── test_remanufacture.py       # 返库幂等、快照防篡改、裁拼/接边/回炉/来源链测试
+    └── test_recall.py              # 追缴开案/追溯/限制/隔离/结案/安装台暂停测试
 ```
 
 运行场景后会生成：
@@ -68,13 +78,16 @@ data/scenario-runs/<时间戳-随机>/
 ```bash
 cd /workspace/paper-carpet
 
-# 完整检查：编译、25 个单元/服务测试、132 项 HTTP 场景断言
+# 完整检查：编译、40 个单元/服务测试、132 项铺设场景断言 + 112 项追缴场景断言
 ./scripts/run_checks.sh
 
-# 只运行真实 HTTP 场景
+# 只运行真实 HTTP 铺设场景
 ./run_scenario.sh
 # 或
 python3 -u scenario.py
+
+# 只运行真实 HTTP 追缴场景
+python3 -u scenario_recall.py
 ```
 
 成功结尾为：
@@ -83,6 +96,11 @@ python3 -u scenario.py
 CHECK SUMMARY: 132 passed, 0 failed
 SCENARIO_PASS: two maker stations, independent restarts, offline handoff/receipt replay,
                constrained replanning, real lay/remove and conflict reporting all verified.
+CHECK SUMMARY: 112 passed, 0 failed
+SCENARIO_PASS: recall case opened on one return batch, material traced across
+               remake/rotation/re-return to different holders, offline actions,
+               late receipt replay, isolation at both ends and closing conditions
+               all verified over real HTTP.
 ```
 
 也可以单独运行测试：
@@ -146,6 +164,13 @@ python3 -m paper_carpet.install_server \
 | `POST /api/remakes` | 登记一次实际再制；同号同内容幂等、同号改内容冲突，整体事务 |
 | `GET /api/remakes` / `GET /api/remakes/{id}` | 再制台账与单次登记结果（产出、耗用、报废、来源链） |
 | `GET /api/pieces/{piece_id}/provenance` | 按输出格查询最初返库片、基准格位和完整变换来源链 |
+| `POST /api/recalls` | 追缴开案：案件号 + 本站一笔最初返库编号 + 基准格坐标；同号同内容幂等、同号改内容 409 |
+| `GET /api/recalls` / `GET /api/recalls/{id}` | 案件列表 / 案件视图（隔离待办、持有端与待核交接、实绩凭据、逐格去向、结案条件） |
+| `POST /api/recalls/{id}/sync` | 把案件通知补传给安装台（断线续办；响应会带回安装台确认状态） |
+| `POST /api/recalls/{id}/isolations` | 登记本站实物的实际隔离（整片或返库格）；按 `isolation_id` 幂等 |
+| `POST /api/recalls/isolation-ingest` | 接收安装台登记的隔离凭据（幂等；实片随即永久标记隔离） |
+| `POST /api/recalls/{id}/install-ack` | 接收安装台的覆盖确认回执（幂等） |
+| `POST /api/recalls/{id}/close` | 结案：覆盖已确认 + 交接已查清 + 凭据齐备才可，否则 409 列 `blockers` |
 
 ### 安装台
 
@@ -168,6 +193,11 @@ python3 -m paper_carpet.install_server \
 | `POST /api/returns` | 对真实拆下的实片向原制作站办返库交接（断线可续办，同拆除只入库一次） |
 | `GET /api/returns` / `GET /api/returns/{id}` | 返库交接记录与验收状态 |
 | `POST /api/returns/{id}/sync` / `POST /api/returns/flush` | 补传未被制作站收下的返库交接 |
+| `POST /api/recalls/ingest` | 接收配置制作站的追缴案件通知；按 `(maker_id, case_id)` 与案件版本幂等 |
+| `GET /api/recalls` / `GET /api/recalls/{id}` | 案件列表 / 台端案件视图（受影响片本地状态、待核交接、隔离登记） |
+| `POST /api/recalls/{id}/confirm` | 确认覆盖：之后不再为受影响片新办普通返库；回执推送制作站可续办 |
+| `POST /api/recalls/{id}/isolations` | 台端核实实物后登记隔离（仍铺着的须先实际拆除；交接未查清 409） |
+| `POST /api/recalls/flush` | 补传未成功的确认回执与隔离登记 |
 
 ## 6. 分区与模板 JSON 示例
 
@@ -275,9 +305,9 @@ python3 -m paper_carpet.install_server \
 最近一次完整检查结果：
 
 ```text
-Ran 22 tests ... OK
-CHECK SUMMARY: 132 passed, 0 failed
-SCENARIO_PASS ...
+Ran 40 tests ... OK
+CHECK SUMMARY: 132 passed, 0 failed   （scenario.py 铺设/返库/再制）
+CHECK SUMMARY: 112 passed, 0 failed   （scenario_recall.py 追缴办理）
 ```
 
 ## 10. 返库与再制 JSON 示例
@@ -335,6 +365,82 @@ POST /api/remakes
 GET /api/pieces/A-RM-DOM-2/provenance
 → 每个输出格返回 origin_return_id / origin_piece_id / origin_cell 与完整 chain[]
 ```
+
+## 11. 追缴办理 JSON 示例
+
+制作站以案件号 + 本站一笔最初返库编号 + 基准格坐标开案（同号同内容幂等，同号改内容 409）：
+
+```json
+POST /api/recalls
+{
+  "case_id": "RC-2026-001",
+  "return_id": "RET-B-X-01",
+  "cells": [[0, 0], [1, 0], [2, 0], [0, 1], [1, 1]],
+  "reason": "返库纸毯 RET-B-X-01 五格压错图案，全链追缴",
+  "operator": "B站质检-周"
+}
+```
+
+案件视图（`GET /api/recalls/RC-2026-001`）列出实际隔离待办、持有端/待核交接、
+实绩凭据与逐格去向；安装台未确认时 `coverage.install_status` 恒为 `unconfirmed`：
+
+```json
+{
+  "case_id": "RC-2026-001", "status": "open",
+  "coverage": {"install_status": "unconfirmed", "note": "安装台尚未确认覆盖（覆盖未确认）"},
+  "todos": [
+    {"item_key": "piece:B-RM-1", "kind": "piece", "holder": "maker_inventory",
+     "action": "isolate_at_maker"},
+    {"item_key": "piece:B-RM-3", "kind": "piece", "holder": "install",
+     "action": "verify_and_isolate_at_install"},
+    {"item_key": "return_cell:RET-B-X-01:0,1", "kind": "return_cell",
+     "holder": "maker_return_stock", "action": "isolate_at_maker"}
+  ],
+  "credentials": {"isolations": [], "scrap_records": [
+    {"return_id": "RET-B-X-01", "cell": [1, 0], "job_id": "JOB-B1"}]},
+  "trace": {"2,0": [
+    {"step": "return_cell", "return_id": "RET-B-X-01", "cell": [2, 0], "state": "consumed"},
+    {"step": "remake_consume", "job_id": "JOB-B2", "output_piece_id": "B-RM-2"},
+    {"step": "piece", "piece_id": "B-RM-2", "status": "handed_over"}]},
+  "closable": {"ok": false, "blockers": [{"code": "install_not_confirmed"}]}
+}
+```
+
+持有端核实实物后登记隔离（制作站登记本站实物；安装台登记台端实物并幂等同步回来）：
+
+```json
+POST /api/recalls/RC-2026-001/isolations        （制作站）
+{"isolation_id": "ISO-RM1", "item": {"kind": "piece", "piece_id": "B-RM-1"},
+ "operator": "B站仓库-赵"}
+
+POST /api/recalls/RC-2026-001/isolations        （安装台）
+{"isolation_id": "ISO-RM3", "piece_id": "B-RM-3", "operator": "安装台-王"}
+```
+
+安装台确认覆盖，制作站结案（条件不齐时 409 并列出 `blockers`）：
+
+```json
+POST /api/recalls/RC-2026-001/confirm           （安装台）
+{"operator": "安装台-台长"}
+
+POST /api/recalls/RC-2026-001/close             （制作站）
+{"operator": "B站追缴经办"}
+```
+
+追缴规则要点：
+
+1. 追溯随实际材料走：跨过多次裁拼、旋转和再返库；已报废格凭 `remake_consumptions`
+   原记录交代；已转入后继的格不再派给历史父片；仅同模板或相邻实片不受牵连。
+2. 制作站开案即停所涉实片的领单绑定和新移交，并拦住再制对所涉实片或返库格的
+   普通耗用和报废（409 `recall_hold`）。
+3. 安装台接收案件即暂停受影响片的候选/铺设/领用；确认后不再为受影响片新办普通
+   返库，此前开始的返库仍可完成，按制作站实际收下的返库格继续跟踪。
+4. 仍铺着的片须先实际拆除才能确认隔离；返库交接未查清时任何一端都不能当成已隔离。
+5. 隔离材料（实片 `status='isolated'`、返库格 `state='isolated'`）永久退出普通
+   领用、铺设、再制和返库；已发生的领用、铺拆和再制记录保留原样。
+6. 开案、同步、确认、隔离、结案全部幂等；答复丢失或进程重启后经
+   `/api/recalls/{id}/sync` 与 `/api/recalls/flush` 续办，重送不多派一件、
+   不覆盖已确认凭据。
 
 ## 9. 设计边界
 

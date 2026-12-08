@@ -96,6 +96,19 @@ class InstallService:
             return self.sync_return(parts[2])
         if route == "/api/returns/flush" and method == "POST":
             return self.flush_returns()
+        # ---- recall cases (追缴办理) ----
+        if route == "/api/recalls/ingest" and method == "POST":
+            return 200, self.ingest_recall_case(payload)
+        if route == "/api/recalls" and method == "GET":
+            return 200, {"ok": True, "cases": self.list_recall_cases()}
+        if route == "/api/recalls/flush" and method == "POST":
+            return 200, self.flush_recall_sync()
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "recalls" and method == "GET":
+            return 200, {"ok": True, "case": self.get_recall_case(parts[2])}
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "recalls" and parts[3] == "confirm" and method == "POST":
+            return 200, self.confirm_recall_case(parts[2], payload)
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "recalls" and parts[3] == "isolations" and method == "POST":
+            return 201, self.register_install_isolation(parts[2], payload)
         return 404, {"ok": False, "error": f"unknown install route: {method} {route}"}
 
     # ---- makers and zones ----------------------------------------------------
@@ -210,6 +223,30 @@ class InstallService:
             rows = self.conn.execute("SELECT DISTINCT piece_id FROM defect_reports").fetchall()
         return {r["piece_id"] for r in rows}
 
+    def _recall_excluded_pieces(self) -> dict[str, str]:
+        """Pieces frozen by received/confirmed recall cases or registered isolations.
+
+        Once a case is received the affected pieces pause (no new laying or
+        requisition); isolated material is excluded permanently.
+        """
+        excluded: dict[str, str] = {}
+        with self.lock:
+            case_rows = self.conn.execute(
+                "SELECT case_id, payload_json FROM install_recall_cases"
+            ).fetchall()
+            iso_rows = self.conn.execute(
+                "SELECT piece_id FROM install_recall_isolations"
+            ).fetchall()
+        for row in case_rows:
+            payload = json.loads(row["payload_json"])
+            for piece in payload.get("affected_pieces", []):
+                excluded.setdefault(str(piece["piece_id"]), f"recall_case:{row['case_id']}")
+            for pid in payload.get("isolated_piece_ids", []):
+                excluded[str(pid)] = "recall_isolated"
+        for row in iso_rows:
+            excluded[str(row["piece_id"])] = "recall_isolated"
+        return excluded
+
     def _laid_fixed(self, defect_ids: set[str]) -> list[dict[str, Any]]:
         with self.lock:
             rows = self.conn.execute(
@@ -227,6 +264,7 @@ class InstallService:
         catalogs, errors = self.fetch_catalogs()
         defect_ids = self._defect_ids()
         returned_ids = self._returned_piece_ids()
+        recall_excluded = self._recall_excluded_pieces()
         with self.lock:
             installed_rows = self.conn.execute(
                 "SELECT piece_id FROM placement_states WHERE state='laid'"
@@ -257,6 +295,9 @@ class InstallService:
                     # A returned/consumed physical piece can never re-enter through
                     # an old plan; only a newly numbered remade piece is claimable.
                     reason = "piece_returned_to_stock"
+                elif pid in recall_excluded:
+                    # 追缴案件暂停/隔离的实片：不再进入新方案候选。
+                    reason = recall_excluded[pid]
                 elif piece.get("status") in {"bound", "handed_over"} and piece.get("bound_claim_id"):
                     if piece["bound_claim_id"] not in claim_set:
                         reason = f"bound_to_other_claim:{piece['bound_claim_id']}"
@@ -373,6 +414,17 @@ class InstallService:
                 groups.setdefault(str(item["maker_id"]), []).append(str(item["piece_id"]))
         else:
             raise ValueError("create_claim requires plan_id or items")
+
+        # 追缴案件所涉实片不能再凭旧目录/旧方案领用。
+        recall_excluded = self._recall_excluded_pieces()
+        held = sorted({pid for pids in groups.values() for pid in pids} & set(recall_excluded))
+        if held:
+            raise HttpError(
+                409,
+                f"pieces {held} 涉及追缴案件，案件期间不能再领用",
+                {"code": "recall_hold",
+                 "pieces": [{"piece_id": pid, "reason": recall_excluded[pid]} for pid in held]},
+            )
 
         with self.lock:
             self.conn.execute(
@@ -496,6 +548,14 @@ class InstallService:
         occurred_at = str(payload.get("occurred_at") or now_iso())
         _, placement = self._find_plan_placement(plan_id, placement_id, piece_id)
         pid = placement["piece_id"]
+        recall_excluded = self._recall_excluded_pieces()
+        if pid in recall_excluded:
+            raise HttpError(
+                409,
+                f"piece {pid} 涉及追缴案件（{recall_excluded[pid]}），案件期间不能再铺设；"
+                "已铺片保持原状，不受此限制追溯",
+                {"piece_id": pid, "code": "recall_hold", "reason": recall_excluded[pid]},
+            )
         if pid in self._returned_piece_ids():
             raise HttpError(
                 409,
@@ -660,6 +720,28 @@ class InstallService:
             placement = json.loads(removed_row["placement_json"])
             maker_id = removed_row["maker_id"]
             removal_event_id = self._removal_event_id(removed_row)
+
+            # 安装台确认案件后，不再为受影响片新办普通返库；已隔离材料永不返库。
+            # 此前开始的返库（本表已有记录）走 sync/flush 续办，不经此检查。
+            recall_excluded = self._recall_excluded_pieces()
+            if target_piece_id in recall_excluded:
+                reason = recall_excluded[target_piece_id]
+                if reason == "recall_isolated":
+                    raise HttpError(
+                        409,
+                        f"piece {target_piece_id} 已登记追缴隔离，隔离材料永久退出普通返库",
+                        {"piece_id": target_piece_id, "code": "recall_isolated"},
+                    )
+                case_id = reason.split(":", 1)[1]
+                case_row = self._find_recall_case(case_id)
+                if case_row and case_row["status"] == "confirmed":
+                    raise HttpError(
+                        409,
+                        f"案件 {case_id} 已经安装台确认，不再为受影响片 {target_piece_id} "
+                        "新办普通返库；此前开始的返库可续办完成",
+                        {"piece_id": target_piece_id, "code": "recall_hold",
+                         "case_id": case_id},
+                    )
 
             maker = next((m for m in self.list_makers() if m["maker_id"] == maker_id), None)
             if not maker:
@@ -864,6 +946,339 @@ class InstallService:
             rows = self.conn.execute("SELECT kind,detail_json,created_at FROM event_log ORDER BY id DESC LIMIT 200").fetchall()
         return [{"kind": r["kind"], "at": r["created_at"], "detail": json.loads(r["detail_json"])} for r in rows]
 
+    # ---- recall cases (追缴办理) ---------------------------------------------
+    def _find_recall_case(self, case_id: str) -> Any:
+        return self.conn.execute(
+            "SELECT * FROM install_recall_cases WHERE case_id=? ORDER BY received_at LIMIT 1",
+            (case_id,),
+        ).fetchone()
+
+    def ingest_recall_case(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """接收配置制作站的追缴案件；按 (maker, case) 与版本幂等。"""
+        case_id = str(payload.get("case_id") or "")
+        maker_id = str(payload.get("maker_id") or "")
+        try:
+            case_version = int(payload.get("case_version") or 0)
+        except (TypeError, ValueError):
+            case_version = 0
+        if not case_id or not maker_id or case_version < 1:
+            raise ValueError("recall case notification requires case_id, maker_id and case_version")
+        with self.lock:
+            maker = self.conn.execute(
+                "SELECT maker_id FROM makers WHERE maker_id=?", (maker_id,)).fetchone()
+        if not maker:
+            raise HttpError(409, f"maker {maker_id} is not configured on this installation table",
+                            {"code": "unknown_maker", "maker_id": maker_id})
+        with self.lock:
+            existing = self.conn.execute(
+                "SELECT * FROM install_recall_cases WHERE maker_id=? AND case_id=?",
+                (maker_id, case_id),
+            ).fetchone()
+            if existing and existing["case_version"] >= case_version:
+                return {"ok": True, "idempotent": True, "case_id": case_id,
+                        "maker_id": maker_id, "install_status": existing["status"],
+                        "case_version": existing["case_version"],
+                        "confirmed_at": existing["confirmed_at"]}
+            if existing:
+                self.conn.execute(
+                    "UPDATE install_recall_cases SET case_version=?, payload_json=?, "
+                    "updated_at=datetime('now') WHERE maker_id=? AND case_id=?",
+                    (case_version, json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                     maker_id, case_id),
+                )
+            else:
+                self.conn.execute(
+                    "INSERT INTO install_recall_cases(case_id, maker_id, case_version, payload_json, "
+                    "status) VALUES(?,?,?,?, 'received')",
+                    (case_id, maker_id, case_version,
+                     json.dumps(payload, ensure_ascii=False, sort_keys=True)),
+                )
+            self.conn.execute(
+                "INSERT INTO event_log(kind,detail_json) VALUES(?,?)",
+                ("recall_case_received", json.dumps(
+                    {"case_id": case_id, "maker_id": maker_id, "case_version": case_version},
+                    ensure_ascii=False)),
+            )
+            self.conn.commit()
+            row = self.conn.execute(
+                "SELECT * FROM install_recall_cases WHERE maker_id=? AND case_id=?",
+                (maker_id, case_id)).fetchone()
+        return {"ok": True, "idempotent": False, "case_id": case_id, "maker_id": maker_id,
+                "install_status": row["status"], "case_version": row["case_version"],
+                "confirmed_at": row["confirmed_at"]}
+
+    def list_recall_cases(self) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM install_recall_cases ORDER BY received_at").fetchall()
+        result = []
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            result.append({
+                "case_id": row["case_id"],
+                "maker_id": row["maker_id"],
+                "status": row["status"],
+                "case_version": row["case_version"],
+                "reason": payload.get("reason"),
+                "origin": payload.get("origin"),
+                "affected_piece_ids": [p["piece_id"] for p in payload.get("affected_pieces", [])],
+                "isolated_piece_ids": payload.get("isolated_piece_ids", []),
+                "received_at": row["received_at"],
+                "confirmed_at": row["confirmed_at"],
+            })
+        return result
+
+    def get_recall_case(self, case_id: str) -> dict[str, Any]:
+        with self.lock:
+            row = self._find_recall_case(case_id)
+            if not row:
+                raise HttpError(404, f"recall case {case_id} not received on this table")
+            payload = json.loads(row["payload_json"])
+            isolations = [dict(r) for r in self.conn.execute(
+                "SELECT * FROM install_recall_isolations WHERE case_id=? ORDER BY created_at",
+                (case_id,)).fetchall()]
+            affected_ids = [p["piece_id"] for p in payload.get("affected_pieces", [])]
+            local_states: list[dict[str, Any]] = []
+            for pid in sorted(set(affected_ids) | {i["piece_id"] for i in isolations}
+                              | set(payload.get("isolated_piece_ids", []))):
+                placement = self.conn.execute(
+                    "SELECT state FROM placement_states WHERE piece_id=?", (pid,)).fetchone()
+                handoffs = [dict(h) for h in self.conn.execute(
+                    "SELECT return_id, status, removal_event_id, updated_at FROM return_handoffs "
+                    "WHERE piece_id=? ORDER BY created_at", (pid,)).fetchall()]
+                local_states.append({
+                    "piece_id": pid,
+                    "placement_state": placement["state"] if placement else None,
+                    "isolated_here": any(i["piece_id"] == pid for i in isolations),
+                    "return_handoffs": handoffs,
+                    "handover_unclear": any(h["status"] == "pending" for h in handoffs),
+                })
+        return {
+            "case_id": row["case_id"],
+            "maker_id": row["maker_id"],
+            "status": row["status"],
+            "case_version": row["case_version"],
+            "reason": payload.get("reason"),
+            "origin": payload.get("origin"),
+            "affected_pieces": payload.get("affected_pieces", []),
+            "affected_returns": payload.get("affected_returns", []),
+            "isolated_piece_ids": payload.get("isolated_piece_ids", []),
+            "scrap_records": payload.get("scrap_records", []),
+            "local_piece_states": local_states,
+            "isolations": isolations,
+            "ack": {"status": row["ack_status"], "acked_at": row["acked_at"],
+                    "last_error": row["last_ack_error"]},
+            "received_at": row["received_at"],
+            "confirmed_at": row["confirmed_at"],
+            "confirm_operator": row["confirm_operator"],
+        }
+
+    def confirm_recall_case(self, case_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """确认覆盖：之后不再为受影响片新办普通返库；回执推送制作站可续办。"""
+        operator = str(payload.get("operator") or "安装台追缴经办")
+        confirmed_at = str(payload.get("confirmed_at") or now_iso())
+        with self.lock:
+            row = self._find_recall_case(case_id)
+            if not row:
+                raise HttpError(404, f"recall case {case_id} not received on this table")
+            already = row["status"] == "confirmed"
+            if not already:
+                self.conn.execute(
+                    "UPDATE install_recall_cases SET status='confirmed', confirmed_at=?, "
+                    "confirm_operator=?, ack_status='pending', updated_at=datetime('now') "
+                    "WHERE maker_id=? AND case_id=?",
+                    (confirmed_at, operator, row["maker_id"], case_id),
+                )
+                self.conn.execute(
+                    "INSERT INTO event_log(kind,detail_json) VALUES(?,?)",
+                    ("recall_case_confirmed", json.dumps(
+                        {"case_id": case_id, "maker_id": row["maker_id"],
+                         "operator": operator}, ensure_ascii=False)),
+                )
+                self.conn.commit()
+            row = self._find_recall_case(case_id)
+        ack = self._push_recall_ack(row)
+        with self.lock:
+            row = self._find_recall_case(case_id)
+        return {"ok": True, "idempotent": already, "case_id": case_id,
+                "install_status": "confirmed", "confirmed_at": row["confirmed_at"],
+                "ack": ack}
+
+    def _push_recall_ack(self, case_row: Any) -> str:
+        maker = next((m for m in self.list_makers() if m["maker_id"] == case_row["maker_id"]), None)
+        if not maker:
+            return "pending"
+        ack_payload = {
+            "case_id": case_row["case_id"],
+            "maker_id": case_row["maker_id"],
+            "status": "confirmed",
+            "confirmed_at": case_row["confirmed_at"],
+            "operator": case_row["confirm_operator"],
+            "case_version": case_row["case_version"],
+        }
+        try:
+            status, body = http_request(
+                "POST", f"{maker['base_url']}/api/recalls/{case_row['case_id']}/install-ack",
+                ack_payload, timeout=8)
+            if status != 200 or not isinstance(body, dict) or not body.get("ok"):
+                raise HttpError(status, f"maker rejected recall ack: {body}", body)
+        except HttpError as exc:
+            with self.lock:
+                self.conn.execute(
+                    "UPDATE install_recall_cases SET ack_status='pending', last_ack_error=? "
+                    "WHERE maker_id=? AND case_id=?",
+                    (str(exc), case_row["maker_id"], case_row["case_id"]),
+                )
+                self.conn.commit()
+            return "pending"
+        with self.lock:
+            self.conn.execute(
+                "UPDATE install_recall_cases SET ack_status='sent', acked_at=datetime('now'), "
+                "last_ack_error=NULL WHERE maker_id=? AND case_id=?",
+                (case_row["maker_id"], case_row["case_id"]),
+            )
+            self.conn.commit()
+        return "sent"
+
+    def register_install_isolation(self, case_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """登记隔离：操作员在安装台持有端核实实物后确认（仍铺着的须先实际拆除）。"""
+        isolation_id = str(payload.get("isolation_id") or "")
+        piece_id = str(payload.get("piece_id") or "")
+        operator = str(payload.get("operator") or "安装台追缴经办")
+        note = str(payload.get("note") or "")
+        occurred_at = str(payload.get("occurred_at") or now_iso())
+        if not isolation_id or not piece_id:
+            raise ValueError("install isolation requires isolation_id and piece_id")
+        with self.lock:
+            case_row = self._find_recall_case(case_id)
+            if not case_row:
+                raise HttpError(404, f"recall case {case_id} not received on this table")
+            existing = self.conn.execute(
+                "SELECT * FROM install_recall_isolations WHERE isolation_id=?",
+                (isolation_id,)).fetchone()
+            if existing:
+                if existing["piece_id"] != piece_id or existing["case_id"] != case_id:
+                    raise HttpError(409, f"isolation {isolation_id} 内容与登记不符",
+                                    {"code": "idempotency_conflict"})
+                sync = existing["sync_status"]
+                if sync != "sent":
+                    sync = self._push_isolation(existing)
+                return {"ok": True, "idempotent": True,
+                        "isolation": dict(self.conn.execute(
+                            "SELECT * FROM install_recall_isolations WHERE isolation_id=?",
+                            (isolation_id,)).fetchone()),
+                        "sync": sync}
+            case_payload = json.loads(case_row["payload_json"])
+            affected = {p["piece_id"] for p in case_payload.get("affected_pieces", [])}
+            already_isolated = set(case_payload.get("isolated_piece_ids", [])) | {
+                r["piece_id"] for r in self.conn.execute(
+                    "SELECT piece_id FROM install_recall_isolations WHERE case_id=?",
+                    (case_id,)).fetchall()}
+            if piece_id in already_isolated:
+                raise HttpError(409, f"piece {piece_id} 已登记隔离",
+                                {"code": "already_isolated", "piece_id": piece_id})
+            if piece_id not in affected:
+                raise HttpError(409, f"piece {piece_id} 不在案件 {case_id} 的受影响实片中",
+                                {"code": "recall_not_affected", "piece_id": piece_id})
+            laid = self.conn.execute(
+                "SELECT state FROM placement_states WHERE piece_id=? AND state='laid'",
+                (piece_id,)).fetchone()
+            if laid:
+                raise HttpError(
+                    409,
+                    f"piece {piece_id} 仍铺在地上；须先实际拆除才能确认隔离",
+                    {"code": "piece_still_laid", "piece_id": piece_id})
+            pending_return = self.conn.execute(
+                "SELECT return_id FROM return_handoffs WHERE piece_id=? AND status='pending'",
+                (piece_id,)).fetchone()
+            if pending_return:
+                raise HttpError(
+                    409,
+                    f"piece {piece_id} 的返库交接 {pending_return['return_id']} 未查清；"
+                    "交接未查清时任何一端都不能当成已隔离",
+                    {"code": "handover_unclear", "piece_id": piece_id,
+                     "return_id": pending_return["return_id"]})
+            self.conn.execute(
+                "INSERT INTO install_recall_isolations(isolation_id, case_id, maker_id, piece_id, "
+                "operator, note, occurred_at, sync_status) VALUES(?,?,?,?,?,?,?, 'pending')",
+                (isolation_id, case_id, case_row["maker_id"], piece_id, operator, note,
+                 occurred_at),
+            )
+            self.conn.execute(
+                "INSERT INTO event_log(kind,detail_json) VALUES(?,?)",
+                ("recall_isolation", json.dumps(
+                    {"isolation_id": isolation_id, "case_id": case_id, "piece_id": piece_id},
+                    ensure_ascii=False)),
+            )
+            self.conn.commit()
+            row = self.conn.execute(
+                "SELECT * FROM install_recall_isolations WHERE isolation_id=?",
+                (isolation_id,)).fetchone()
+        sync = self._push_isolation(row)
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT * FROM install_recall_isolations WHERE isolation_id=?",
+                (isolation_id,)).fetchone()
+        return {"ok": True, "idempotent": False, "isolation": dict(row), "sync": sync}
+
+    def _push_isolation(self, iso_row: Any) -> str:
+        maker = next((m for m in self.list_makers() if m["maker_id"] == iso_row["maker_id"]), None)
+        if not maker:
+            return "pending"
+        payload = {
+            "isolation_id": iso_row["isolation_id"],
+            "case_id": iso_row["case_id"],
+            "maker_id": iso_row["maker_id"],
+            "piece_id": iso_row["piece_id"],
+            "operator": iso_row["operator"],
+            "note": iso_row["note"],
+            "occurred_at": iso_row["occurred_at"],
+            "source": "install",
+        }
+        try:
+            status, body = http_request(
+                "POST", f"{maker['base_url']}/api/recalls/isolation-ingest", payload, timeout=8)
+            if status != 200 or not isinstance(body, dict) or not body.get("ok"):
+                raise HttpError(status, f"maker rejected isolation: {body}", body)
+        except HttpError as exc:
+            with self.lock:
+                self.conn.execute(
+                    "UPDATE install_recall_isolations SET sync_status='pending', "
+                    "last_sync_error=? WHERE isolation_id=?",
+                    (str(exc), iso_row["isolation_id"]),
+                )
+                self.conn.commit()
+            return "pending"
+        with self.lock:
+            self.conn.execute(
+                "UPDATE install_recall_isolations SET sync_status='sent', "
+                "synced_at=datetime('now'), last_sync_error=NULL WHERE isolation_id=?",
+                (iso_row["isolation_id"],),
+            )
+            self.conn.commit()
+        return "sent"
+
+    def flush_recall_sync(self) -> dict[str, Any]:
+        """补传未成功的确认回执与隔离登记（断线/答复丢失后续办）。"""
+        sent, failed = [], []
+        with self.lock:
+            ack_rows = self.conn.execute(
+                "SELECT * FROM install_recall_cases WHERE status='confirmed' "
+                "AND ack_status='pending'").fetchall()
+            iso_rows = self.conn.execute(
+                "SELECT * FROM install_recall_isolations WHERE sync_status='pending'").fetchall()
+        for row in ack_rows:
+            if self._push_recall_ack(row) == "sent":
+                sent.append(f"ack:{row['case_id']}")
+            else:
+                failed.append({"ack": row["case_id"]})
+        for row in iso_rows:
+            if self._push_isolation(row) == "sent":
+                sent.append(f"isolation:{row['isolation_id']}")
+            else:
+                failed.append({"isolation": row["isolation_id"]})
+        return {"ok": not failed, "sent": sent, "failed": failed}
+
     def state_overview(self) -> dict[str, Any]:
         zone = None
         try:
@@ -890,6 +1305,7 @@ class InstallService:
             "recent_plans": plans,
             "claims": self.list_claims(),
             "returns": self.list_returns(),
+            "recall_cases": self.list_recall_cases(),
         }
 
 
